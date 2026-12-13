@@ -12,14 +12,66 @@ void quantize32(vec4 v, uint dst, uint width, uint block) {
     if (lane < 8) {
         uvec4 q = uvec4(q8Integer(v.x, scale), q8Integer(v.y, scale),
                         q8Integer(v.z, scale), q8Integer(v.w, scale)) & 255u;
-        data[dst + block * 8 + lane] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+        data[dst + (waveQ8 ? lane * (width / 32) + block : block * 8 + lane)] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
     }
     if (lane == 0) data[dst + width + block] = floatBitsToUint(scale);
+}
+
+// Four consecutive groups per invocation give each metadata word one writer.
+// All addressing is relative to the original GGUF and resident matrix offsets.
+uint blockScale(uint src) {
+    if (staticFormat != 29) return halfEven(src);
+    uint bits = 0;
+    for (uint j = 0; j < 4; ++j) bits |= (halfEven(src + 48 + 2*j) >> 12) << (4*j);
+    return bits;
+}
+
+void prepareHybrid() {
+    uint count = p.weightGroups;
+    uint first = 4 * gl_GlobalInvocationID.x;
+    if (first >= count) return;
+    uint expert = gl_WorkGroupID.y;
+    uint block = first / 8;
+    uint bytes = staticFormat == 29 ? 56 : (staticFormat == 16 ? 66 : 74);
+    uint src = p.matrix + expert * p.weightStride + block * bytes;
+    uint dst = p.dst + expert * p.dstStride;
+    uint metadata = 0;
+    for (uint j = 0; j < 4; ++j) {
+        uint g = (first & 7) + j;
+        uint a, b;
+        if (staticFormat == 29) {
+            uint low = wordEven(src + 4*g);
+            uint high = halfEven(src + 32 + 2*g);
+            uint pairs[4];
+            for (uint k = 0; k < 4; ++k) {
+                uint h = (high >> (4*k)) & 15;
+                uint grid = ((low >> (8*k)) & 255) + (h & 7)*256;
+                pairs[k] = (grids[1536+grid] >> ((h>>3)*16)) & 65535;
+            }
+            a = pairs[0] | (pairs[1]<<16);
+            b = pairs[2] | (pairs[3]<<16);
+            uint pair = halfEven(src+48+2*(g/2)) >> (6*(g%2));
+            metadata |= ((pair&7) | (((pair>>3)&7)<<4)) << (8*j);
+        } else {
+            a = wordEven(src+2+8*g);
+            b = wordEven(src+6+8*g);
+        }
+        data[dst+first+j] = a;
+        data[dst+count+first+j] = b;
+    }
+    uint tail = dst+2*count;
+    if (staticFormat == 29) data[tail+first/4] = metadata;
+    if (staticFormat == 17) data[tail+count/16+first/4] = wordEven(src+66+(first&7));
+    if ((first & 15) == 0) {
+        uint scaleBase = tail + (staticFormat == 29 ? count/4 : 0);
+        data[scaleBase+block/2] = blockScale(src) | (blockScale(src+bytes)<<16);
+    }
 }
 
 void main() {
     uint group = gl_WorkGroupID.x;
     uint lane = gl_SubgroupInvocationID;
+    if (operation == 6) { prepareHybrid(); return; }
     if (operation == 5) {
         uint vectors = p.cols / 4;
         uvec4 acc = uvec4(0);

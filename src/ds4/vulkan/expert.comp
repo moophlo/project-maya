@@ -181,6 +181,11 @@ layout(constant_id = 14) const bool vectorActivations = false;
 layout(set=0, binding=2, std430) readonly buffer ActivationVectors { uvec4 activation4[]; };
 uint matrixCols() { return fixedCols == 0 ? p.cols : fixedCols; }
 
+layout(constant_id = 18) const bool waveQ8 = false;
+uint activationIndex(uint x, uint quartet) {
+    return inputBase() + (waveQ8 ? quartet*(matrixCols()/32) + x/32 : x/4 + quartet);
+}
+
 float dotAffine(uint matrix, uint group, uint x) {
     uint count = p.weightGroups, base = matrix/4 + group;
     uint b0 = weights[base], b1 = weights[base+count], b2 = weights[base+2*count];
@@ -215,7 +220,7 @@ float dotQuartets(uint matrix, uint group, uint x) {
     for (uint j = 0; j < 8; ++j) {
         uint id = bitfieldExtract(j < 4 ? low0 : low1, int(j%4)*8, 8);
         id += iq1 ? (mixedTable == 2 ? 3584u : 1296u) : (((meta >> (3*j)) & 7) << 8);
-        sums[j/4] += dotI8x4(int(grids[id]), int(data[inputBase()+x/4+j]), 0);
+        sums[j/4] += dotI8x4(int(grids[id]), int(data[activationIndex(x,j)]), 0);
     }
     int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
     return float(total) * ((unpackHalf2x16(d).x * 0.125) *
@@ -346,6 +351,7 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
             }
             uint activation = data[inputBase() + x / 4 + octet * 2 + word];
 #ifdef MAYA_SUBGROUP
+            if (waveQ8) activation = data[activationIndex(x,octet*2+word)];
             if (vectorActivations) activation = octet < 2 ? q0[octet*2+word] : q1[(octet-2)*2+word];
 #endif
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);

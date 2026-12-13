@@ -136,7 +136,12 @@ std::vector<U32> mixedCodebooks(const QuartetTables& q) {
     return table;
 }
 
-void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead, U32 bankCount) {
+struct Admission {
+    int runs = 0;
+    bool gpuPack = false, verify = false, hostStage = false, waveQ8 = false, fuseQ8 = false;
+};
+
+void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead, U32 bankCount, const Admission& options) {
     const auto& f = fixtures.front();
     const U32 expertCount = U32(fixtures.size());
     const bool grid = expertCount > 1 && !serial;
@@ -164,25 +169,31 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     std::cout << "queue_family " << family << '\n';
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
-    const bool fuseQuant = variant == "subgroup-q8";
+    const bool hybrid = variant == "iq-format-hybrid";
+    const bool direct = variant == "iq-format-raw";
+    require(hybrid || !(options.gpuPack || options.hostStage || options.waveQ8 || options.fuseQ8),
+            "layout tuning flags require iq-format-hybrid");
+    require(!options.verify || options.gpuPack, "--verify-pack requires --gpu-pack");
+    require(!(options.hostStage && options.gpuPack), "choose one pack implementation");
+    const bool fuseQuant = variant == "subgroup-q8" || options.fuseQ8;
     const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
     const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
     const U32 rowTile = variant == "iq-row2" ? 2 : (variant == "iq-row4" ? 4 : (variant == "iq-row8" ? 8 : 1));
-    const U32 mixed = variant == "iq-format-table" ? 1 : (variant == "iq-format-hybrid" ? 2 : 0);
+    const U32 mixed = (direct || variant == "iq-format-table") ? 1 : (hybrid ? 2 : 0);
     const bool compact = mixed || variant == "iq-planes-mask";
     const bool signedPlanes = variant == "iq-planes-direct";
     const bool affine = variant == "iq-affine";
     const bool vectors = variant == "iq-planes-vectors" || affine;
     const bool quartets = affine || variant == "iq-quartets" || variant == "iq-quartets-shape";
     const bool fixedShape = rowTile > 1 || vectors || variant == "iq-planes-shape" || variant == "iq-quartets-shape";
-    const bool planar = compact || signedPlanes || quartets || fixedShape || localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
+    const bool planar = (compact && !direct) || signedPlanes || quartets || fixedShape || localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
     const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
-    const bool wordLoads = planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
+    const bool wordLoads = direct || planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
     const bool lookup = signedPlanes || variant == "packed-lut" || variant == "subgroup8-lut" || variant == "subgroup8-words-lut";
     const bool tile = wordLoads || fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
     const bool subgroup = tile || variant == "subgroup";
     const bool packedDot = lookup || subgroup || variant == "packed";
-    require(expertCount == 1 || (subgroup && !fuseQuant), "multi-expert probe needs an unfused-Q8 subgroup variant");
+    require(expertCount == 1 || subgroup, "multi-expert probe needs a subgroup variant");
     require(!streamRead || (tile && !serial && !stageTime), "stream diagnostic requires a tiled, non-serial kernel");
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
     vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
@@ -250,11 +261,9 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     std::cout << "resident_weight_bytes " << expertCount * residentSize << '\n'
               << "source_weight_bytes " << expertCount * f.weights.size() << '\n';
     Buffer weights(*dev, gpu, expertCount * residentSize);
-    for (U32 i = 0; i < expertCount; ++i) {
+    auto prepareCpu = [&](U32 i, uint8_t* dest) {
         const auto& expert = fixtures[i];
-        auto* dest = static_cast<uint8_t*>(weights.ptr) + i * residentSize;
         if (planar) {
-            const auto start = std::chrono::steady_clock::now();
             if (quartets || mixed == 2) {
                 const auto planes = mixed == 2 && (f.gate_type != 29 || f.down_type != 29) ?
                                     make_iq_planes(expert) : std::vector<uint8_t>{};
@@ -270,19 +279,16 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
                 const auto planes = make_iq_planes(expert, rowTile);
                 std::memcpy(dest, planes.data(), planes.size());
             }
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            std::cout << "repack_us " << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
         } else {
             std::memcpy(dest, expert.weights.data(), expert.weights.size());
         }
-    }
+    };
     // Separate device allocations, same mathematical operands. Each measured
     // iteration chooses one bank. No copies, eviction commands or extra fences
     // are inserted in the interval.
     std::vector<std::unique_ptr<Buffer>> otherBanks;
     for (U32 bank = 1; bank < bankCount; ++bank) {
         otherBanks.emplace_back(std::make_unique<Buffer>(*dev, gpu, expertCount * residentSize));
-        std::memcpy(otherBanks.back()->ptr, weights.ptr, expertCount * residentSize);
     }
     std::cout << "weight_banks " << bankCount << '\n';
     using namespace ik2_iq::host;
@@ -333,15 +339,15 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             require(tableWords * sizeof(U32) + 1024 <= props.limits.maxComputeSharedMemorySize,
                     "insufficient shared memory for the IQ table");
         }
-        const std::array<U32, 18> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
+        const std::array<U32, 19> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
                                           U32(planar), split ? 2u : 1u, U32(grid), tableWords, U32(quartets),
                                           fixedShape ? (operation == 1 ? f.ff : f.dim) : 0u, fixedShape ? width : 0u,
-                                          U32(affine), U32(vectors), rowTile, U32(compact), mixed};
+                                          U32(affine), U32(vectors), rowTile, U32(compact), mixed, U32(options.waveQ8)};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); map(10); map(11); map(12); map(13); map(14); map(15); map(16); map(17); }
+        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); map(10); map(11); map(12); map(13); map(14); map(15); map(16); map(17); map(18); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -361,9 +367,10 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto gateUp = pipeline(fuseQuant ? 4 : (fused ? 3 : 1), specialize ? f.gate_type : 0, gateRows);
     auto down = pipeline(1, specialize ? f.down_type : 0, downRows);
     auto activation = fused ? vk::UniquePipeline{} : pipeline(2, 0);
-    vk::DescriptorPoolSize poolSize(storage, 3 * bankCount);
-    auto pool = dev->createDescriptorPoolUnique({{}, bankCount, poolSize});
-    std::vector<vk::DescriptorSetLayout> bankLayouts(bankCount, *descLayout);
+    const U32 setCount = bankCount + U32(options.gpuPack);
+    vk::DescriptorPoolSize poolSize(storage, 3 * setCount);
+    auto pool = dev->createDescriptorPoolUnique({{}, setCount, poolSize});
+    std::vector<vk::DescriptorSetLayout> bankLayouts(setCount, *descLayout);
     auto sets = dev->allocateDescriptorSets({*pool, bankLayouts});
     for (U32 bank = 0; bank < bankCount; ++bank) {
         const auto& weightBuffer = bank == 0 ? weights : *otherBanks[bank - 1];
@@ -460,6 +467,81 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         }
         require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
     };
+    std::unique_ptr<Buffer> original;
+    std::array<vk::UniquePipeline,3> packPipelines;
+    vk::CommandBuffer packCommand;
+    if (options.gpuPack) {
+        original = std::make_unique<Buffer>(*dev, gpu, expertCount * f.weights.size());
+        const vk::Buffer handles[] = {*original->buffer, *tables.buffer, *weights.buffer};
+        for (U32 i = 0; i < 3; ++i) {
+            vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
+            dev->updateDescriptorSets(vk::WriteDescriptorSet(sets.back(), i, 0, 1, storage, nullptr, &info), {});
+        }
+        packCommand = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
+        packCommand.begin(vk::CommandBufferBeginInfo{});
+        packCommand.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, sets.back(), {});
+        packCommand.pipelineBarrier(vk::PipelineStageFlagBits::eHost, compute, {},
+            vk::MemoryBarrier(vk::AccessFlagBits::eHostWrite, readAccess), {}, {});
+        for (U32 role = 0; role < offsets.size(); ++role) {
+            const U32 type = role == 2 ? f.down_type : f.gate_type;
+            packPipelines[role] = pipeline(6, type);
+            Params p{};
+            p.matrix = f.offset[role];
+            p.dst = offsets[role]/4;
+            p.weightGroups = U32(blocks * 8);
+            p.weightStride = U32(f.weights.size());
+            p.dstStride = U32(residentSize/4);
+            packCommand.bindPipeline(vk::PipelineBindPoint::eCompute, *packPipelines[role]);
+            packCommand.pushConstants(*layout, stage, 0, sizeof(p), &p);
+            const U32 threads = width*8;
+            packCommand.dispatch((p.weightGroups/4+threads-1)/threads, expertCount, 1);
+        }
+        packCommand.pipelineBarrier(compute, compute | vk::PipelineStageFlagBits::eHost, {},
+            vk::MemoryBarrier(writeAccess, readAccess | vk::AccessFlagBits::eHostRead), {}, {});
+        packCommand.end();
+    }
+    std::vector<uint8_t> hostStage(options.hostStage || options.verify ? residentSize : 0);
+    using Clock = std::chrono::steady_clock;
+    auto elapsedUs = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b-a).count(); };
+    for (int attempt = 0; attempt < std::max(1, options.runs); ++attempt) {
+        const auto start = Clock::now();
+        for (U32 i = 0; i < expertCount; ++i) {
+            auto* dest = static_cast<uint8_t*>(weights.ptr) + i * residentSize;
+            if (original) {
+                std::memcpy(static_cast<uint8_t*>(original->ptr) + i*f.weights.size(),
+                            fixtures[i].weights.data(), f.weights.size());
+            } else if (options.hostStage) {
+                prepareCpu(i, hostStage.data());
+                std::memcpy(dest, hostStage.data(), residentSize);
+            } else if (options.runs || !planar) prepareCpu(i, dest);
+            else {
+                const auto before = Clock::now();
+                prepareCpu(i, dest);
+                std::cout << "repack_us " << elapsedUs(before, Clock::now()) << '\n';
+            }
+        }
+        if (original) submitOne(packCommand);
+        const auto ready = Clock::now();
+        if (options.runs) {
+            // Complete the first projection before stopping the cold-path timer.
+            if (serial) { for (auto cmd : commands) submitOne(cmd); }
+            else submitOne(commands.front());
+            auto done = Clock::now();
+            std::cout << "admission_us " << elapsedUs(start, ready) << " first_forward_us "
+                      << elapsedUs(start, done) << '\n';
+        }
+    }
+    if (options.verify) {
+        for (U32 i = 0; i < expertCount; ++i) {
+            prepareCpu(i, hostStage.data());
+            auto* deviceBytes = static_cast<const uint8_t*>(weights.ptr) + i*residentSize;
+            require(std::memcmp(deviceBytes, hostStage.data(), residentSize) == 0, "GPU packed bytes differ");
+        }
+        std::cout << "verified_pack_bytes " << expertCount*residentSize << '\n';
+    }
+    // The staging allocation is only needed until the prepared weights are visible.
+    original.reset();
+    for (auto& bank : otherBanks) std::memcpy(bank->ptr, weights.ptr, expertCount * residentSize);
     U32 nextBank = 0;
     auto submitAndWait = [&] {
         if (serial) {
@@ -527,7 +609,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         for (U32 j = 0; j < 32; ++j) {
             U32 i = 32*block+j;
             U32 expected = U32(scale == 0 ? 0 : int(std::nearbyint(f.input[i]/scale))) & 255u;
-            U32 actual = packedDot ? (qwords[i/4] >> (8*(i%4))) : qwords[i];
+            U32 actual = packedDot ? (qwords[options.waveQ8 ? (j/4)*(f.dim/32)+block : i/4] >> (8*(i%4))) : qwords[i];
             require((actual&255u) == expected, "Q8 input code mismatch at element " + std::to_string(i));
         }
     }
@@ -542,16 +624,26 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw] [--gpu-pack] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
     std::vector<Fixture> fixtures;
     append_expert(fixtures, argv[1]);
     int pollUs = 0, banks = 1;
+    Admission options;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--gpu-time") gpuTime = true;
+        if (option == "--gpu-pack") options.gpuPack = true;
+        else if (option == "--verify-pack") options.verify = true;
+        else if (option == "--host-stage") options.hostStage = true;
+        else if (option == "--wave-q8") options.waveQ8 = true;
+        else if (option == "--fuse-q8") options.fuseQ8 = true;
+        else if (option == "--admission-runs" && i+1 < argc) {
+            options.runs = std::stoi(argv[++i]);
+            require(options.runs >= 1 && options.runs <= 100, "admission runs must be in [1,100]");
+        }
+        else if (option == "--gpu-time") gpuTime = true;
         else if (option == "--stage-time") stageTime = gpuTime = true;
         else if (option == "--compute-queue") computeOnly = true;
         else if (option == "--expert" && i + 1 < argc) append_expert(fixtures, argv[++i]);
@@ -567,6 +659,6 @@ int main(int argc, char** argv) try {
             require(pollUs >= 0 && pollUs <= 1000, "poll limit must be in [0,1000] us");
         } else throw std::runtime_error("unknown or incomplete option: " + option);
     }
-    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial, scoped, streamRead, U32(banks));
+    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial, scoped, streamRead, U32(banks), options);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
