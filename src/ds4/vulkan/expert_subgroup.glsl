@@ -27,6 +27,7 @@ void main() {
         return;
     }
 
+    prepareGrid();
     uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
     for (uint slot = gl_SubgroupID; slot < rowsPerGroup; slot += gl_NumSubgroups) {
         uint row = group * rowsPerGroup + slot;

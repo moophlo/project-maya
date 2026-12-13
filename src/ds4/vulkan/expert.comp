@@ -87,6 +87,25 @@ const bool planeLayout = false;
 const uint laneParts = 1;
 #endif
 
+#ifdef MAYA_SUBGROUP
+layout(constant_id = 9) const uint tableWords = 1;
+shared uint localGrid[tableWords];
+uint gridStart() { return weightFormat() == 29 ? 768u : (weightFormat() == 16 ? 0u : 256u); }
+void prepareGrid() {
+    if (tableWords > 1) {
+        uint start = 2 * gridStart();
+        for (uint j = gl_LocalInvocationIndex; j < tableWords; j += gl_WorkGroupSize.x) localGrid[j] = grids[start + j];
+        barrier();
+    }
+}
+#endif
+uint codeWord(uint index, uint word) {
+#ifdef MAYA_SUBGROUP
+    if (tableWords > 1) return localGrid[2 * (index - gridStart()) + word];
+#endif
+    return grids[2 * index + word];
+}
+
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
     uint scaleBits, scales, aux = 0;
     uint indices = 0, highBits = 0;
@@ -169,7 +188,7 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
                                                   : index * 128u + (signs & 127u);
                 codes = grids[2 * entry + word];
             } else {
-                codes = signedCodes(grids[2 * index + word], signs >> (4 * word), delta);
+                codes = signedCodes(codeWord(index, word), signs >> (4 * word), delta);
             }
             uint activation = data[inputBase() + x / 4 + octet * 2 + word];
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);

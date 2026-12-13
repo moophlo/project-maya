@@ -111,7 +111,9 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
     const bool fuseQuant = variant == "subgroup-q8";
-    const bool planar = variant == "iq-planes" || variant == "iq-planes-split2";
+    const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
+    const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
+    const bool planar = localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
     const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
     const bool wordLoads = planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
     const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut" || variant == "subgroup8-words-lut";
@@ -212,12 +214,19 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
         const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        const std::array<U32, 9> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads), U32(planar), split ? 2u : 1u, U32(grid)};
+        U32 tableWords = 1;
+        if (localTable && operation != 0) {
+            tableWords = format == 29 ? 4096u : (format == 16 ? 512u : 1024u);
+            require(tableWords * sizeof(U32) + 1024 <= props.limits.maxComputeSharedMemorySize,
+                    "insufficient shared memory for the IQ table");
+        }
+        const std::array<U32, 10> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
+                                          U32(planar), split ? 2u : 1u, U32(grid), tableWords};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); map(6); map(7); map(8); }
+        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -231,7 +240,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool specialize = fused || variant == "specialized";
     require(specialize || variant == "baseline", "unknown expert variant: " + variant);
     auto quant = pipeline(0, 0);
-    const U32 downRows = tile ? 8 : 1;
+    const U32 downRows = tile32 ? 32 : (tile ? 8 : 1);
     const U32 gateRows = fuseQuant ? 32 : downRows;
     auto gateUp = pipeline(fuseQuant ? 4 : (fused ? 3 : 1), specialize ? f.gate_type : 0, gateRows);
     auto down = pipeline(1, specialize ? f.down_type : 0, downRows);
@@ -362,7 +371,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false;
