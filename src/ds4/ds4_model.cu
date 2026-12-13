@@ -13,6 +13,9 @@
 #include "ds4_model.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
+#ifdef MAYA_ROUTED_VULKAN
+#include "vulkan/runtime.hpp"
+#endif
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
@@ -2589,6 +2592,9 @@ struct Model::Impl {
     }
 
     ~Impl() {
+#ifdef MAYA_ROUTED_VULKAN
+        routed_vk::reset();
+#endif
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -24707,8 +24713,14 @@ struct Model::Impl {
                 ma.n_ff = FF;
                 ma.limit = g.lim;
                 const bool mx = lay.fmt == gg::kFmtMXFP4;
-                if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
-                else x3::moe_gate_up(ma, d.x, d.xg, s);
+                bool projected = false;
+#ifdef MAYA_ROUTED_VULKAN
+                if (mx && lc < 0 && nm == 1 && !l.mtp) projected = gg::vk_token(ma, d.x, l.il, d.ridx, s);
+#endif
+                if (!projected) {
+                    if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                    else x3::moe_gate_up(ma, d.x, d.xg, s);
+                }
                 prof_mark(d, 3);
                 // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
                 // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
@@ -24729,7 +24741,7 @@ struct Model::Impl {
                     ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
                 }
                 prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s, projected);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
@@ -24796,7 +24808,7 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, nm == 1 && !l.mtp ? l.il : -1, d.ridx) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
                 }

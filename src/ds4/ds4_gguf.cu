@@ -1,5 +1,8 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
+#ifdef MAYA_ROUTED_VULKAN
+#include "vulkan/runtime.hpp"
+#endif
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
@@ -2162,28 +2165,42 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+#ifdef MAYA_ROUTED_VULKAN
+static bool vk_enabled() {
+    static const bool on = [] { auto v = std::getenv("MAYA_DS4_ROUTED_VULKAN"); return v && std::strcmp(v,"1")==0; }();
+    return on;
+}
+bool vk_token(const x3::MoeArgs& a, const float* x, int layer, const int* ids, cudaStream_t s) {
+    if (!vk_enabled() || a.mix.n || a.lay.gg_type[0]!=a.lay.gg_type[1]) return false;
+    auto* sc = scratch(s);
+    return sc && routed_vk::project(layer,ids,a.plan_ptr,x,a.n_embd,sc->part,1,a.k,a.n_embd,a.n_ff,
+                                    a.lay.gg_type[0],a.lay.gg_type[2],a.lay.trellis,a.limit,s);
+}
+#endif
+void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s, bool projected) {
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
-    MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
-    m.plan_ptr = a.plan_ptr;
-    m.h = const_cast<float*>(h);
-    m.part = sc->part;
-    m.hq = sc->hq;
-    m.hd = sc->hd;
-    const bool mx = mx_role(a.lay, false);
-    (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
-    if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
-        iq::Args ia;
-        if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;
-        ia.plan_ptr = a.plan_ptr;
-        ia.part = sc->part;
-        ia.hq = sc->hq;
-        ia.hd = sc->hd;
-        iq::down(ia, a.k, 1, s);
-    } else {
-        launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
+    if (!projected) {
+        MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
+        m.plan_ptr = a.plan_ptr;
+        m.h = const_cast<float*>(h);
+        m.part = sc->part;
+        m.hq = sc->hq;
+        m.hd = sc->hd;
+        const bool mx = mx_role(a.lay, false);
+        (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+        if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
+            iq::Args ia;
+            if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;
+            ia.plan_ptr = a.plan_ptr;
+            ia.part = sc->part;
+            ia.hq = sc->hq;
+            ia.hd = sc->hd;
+            iq::down(ia, a.k, 1, s);
+        } else {
+            launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
+        }
     }
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
@@ -2204,52 +2221,61 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int layer, const int* ids) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
         return false;
     }
-    MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
-    m.grp_ptr = a.grp_ptr;
-    m.grp_start = a.grp_start;
-    m.grp_ent = a.grp_ent;
-    m.n_groups = a.n_groups;
-    Scratch* sc = scratch(s);
-    if (sc == nullptr) return false;
-    m.x = a.x;
-    m.x_stride = a.x_stride;
-    m.h = a.h;
-    m.part = a.part;
-    m.xq = sc->xq;
-    m.xd = sc->xd;
-    m.hq = sc->hq;
-    m.hd = sc->hd;
-    const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
-    const bool mx_gu = mx_role(a.lay, true), mx_d = mx_role(a.lay, false);
-    iq::Args ia;
-    if (!mx_gu || !mx_d) {   // a low-bit role: ds4_iq's kernels on the same groups and scratch
-        if ((!mx_gu && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", true)) ||
-            (!mx_d && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", false)))
-            return false;
-        ia.grp_ptr = a.grp_ptr;
-        ia.grp_start = a.grp_start;
-        ia.grp_ent = a.grp_ent;
-        ia.n_groups = a.n_groups;
-        ia.h = a.h;
-        ia.part = a.part;
-        ia.xq = sc->xq;
-        ia.xd = sc->xd;
-        ia.hq = sc->hq;
-        ia.hd = sc->hd;
+#ifdef MAYA_ROUTED_VULKAN
+    const bool projected = vk_enabled() && layer>=0 && ids && !a.mix.n && a.lay.gg_type[0]==a.lay.gg_type[1] &&
+        routed_vk::project(layer,ids,a.plan_ptr,a.x,a.x_stride,a.part,a.T,a.k,a.n_embd,a.n_ff,
+                           a.lay.gg_type[0],a.lay.gg_type[2],a.lay.trellis,a.limit,s);
+#else
+    constexpr bool projected = false;
+#endif
+    if (!projected) {
+        MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
+        m.grp_ptr = a.grp_ptr;
+        m.grp_start = a.grp_start;
+        m.grp_ent = a.grp_ent;
+        m.n_groups = a.n_groups;
+        Scratch* sc = scratch(s);
+        if (sc == nullptr) return false;
+        m.x = a.x;
+        m.x_stride = a.x_stride;
+        m.h = a.h;
+        m.part = a.part;
+        m.xq = sc->xq;
+        m.xd = sc->xd;
+        m.hq = sc->hq;
+        m.hd = sc->hd;
+        const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
+        const bool mx_gu = mx_role(a.lay, true), mx_d = mx_role(a.lay, false);
+        iq::Args ia;
+        if (!mx_gu || !mx_d) {   // a low-bit role: ds4_iq's kernels on the same groups and scratch
+            if ((!mx_gu && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", true)) ||
+                (!mx_d && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", false)))
+                return false;
+            ia.grp_ptr = a.grp_ptr;
+            ia.grp_start = a.grp_start;
+            ia.grp_ent = a.grp_ent;
+            ia.n_groups = a.n_groups;
+            ia.h = a.h;
+            ia.part = a.part;
+            ia.xq = sc->xq;
+            ia.xd = sc->xd;
+            ia.hq = sc->hq;
+            ia.hd = sc->hd;
+        }
+        (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+        if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+        else iq::gate_up(ia, groups, a.T, s);
+        // (rows of picks not on the device: unused)
+        (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+        if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
+        else iq::down(ia, groups, a.T, s);
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-    if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else iq::gate_up(ia, groups, a.T, s);
-    // (rows of picks not on the device: unused)
-    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
-    if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    else iq::down(ia, groups, a.T, s);
     if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;

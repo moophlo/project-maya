@@ -56,8 +56,14 @@ uint expertIndex() { return routedGrid ? gl_WorkGroupID.y : 0; }
 uint inputBase() { return p.src + expertIndex() * p.srcStride; }
 uint outputBase() { return p.dst + expertIndex() * p.dstStride; }
 uint hiddenQuantBase() { return p.quantDst + expertIndex() * p.dstStride; }
-uint gateBase() { return p.matrix + expertIndex() * p.weightStride; }
-uint upBase() { return p.up + expertIndex() * p.weightStride; }
+#ifdef MAYA_SUBGROUP
+layout(constant_id = 19) const bool indirectWeights = false;
+#else
+const bool indirectWeights = false;
+#endif
+uint weightSlot() { return indirectWeights ? data[expertIndex()] : expertIndex(); }
+uint gateBase() { return p.matrix + weightSlot() * p.weightStride; }
+uint upBase() { return p.up + weightSlot() * p.weightStride; }
 shared float values[32];
 shared float upValues[32];
 uint weightFormat() { return staticFormat != 0 ? staticFormat : p.format; }
