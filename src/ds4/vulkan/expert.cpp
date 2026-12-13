@@ -1,0 +1,157 @@
+#include "fixture.hpp"
+#include "ik2_iq_tables.h"
+#include <vulkan/vulkan.hpp>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+
+using namespace expert_test;
+namespace {
+constexpr auto compute = vk::PipelineStageFlagBits::eComputeShader;
+constexpr auto readAccess = vk::AccessFlagBits::eShaderRead;
+constexpr auto writeAccess = vk::AccessFlagBits::eShaderWrite;
+constexpr auto storage = vk::DescriptorType::eStorageBuffer;
+using U32 = uint32_t;
+struct Params { U32 cols, format, matrix, src, dst, up; float limit; };
+static_assert(sizeof(Params) == 28);
+
+std::string pci_address(vk::PhysicalDevice gpu) {
+    for (const auto& ext : gpu.enumerateDeviceExtensionProperties()) {
+        if (std::strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) continue;
+        auto props = gpu.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePCIBusInfoPropertiesEXT>();
+        const auto& pci = props.get<vk::PhysicalDevicePCIBusInfoPropertiesEXT>();
+        std::ostringstream s;
+        s << std::hex << std::setfill('0') << std::setw(4) << pci.pciDomain << ':' << std::setw(2) << pci.pciBus
+          << ':' << std::setw(2) << pci.pciDevice << '.' << pci.pciFunction;
+        return s.str();
+    }
+    return {};
+}
+
+struct Buffer {
+    vk::UniqueDeviceMemory memory;
+    vk::UniqueBuffer buffer;
+    vk::Device device;
+    void* ptr;
+    Buffer(vk::Device dev, vk::PhysicalDevice gpu, size_t size) : device(dev) {
+        require(size <= gpu.getProperties().limits.maxStorageBufferRange, "descriptor range too large");
+        buffer = dev.createBufferUnique({{}, size, vk::BufferUsageFlagBits::eStorageBuffer});
+        const auto req = dev.getBufferMemoryRequirements(*buffer);
+        const auto mem = gpu.getMemoryProperties();
+        const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+                           vk::MemoryPropertyFlagBits::eDeviceLocal;
+        U32 i = 0;
+        for (; i < mem.memoryTypeCount; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & flags) == flags) break;
+        require(i < mem.memoryTypeCount, "probe needs host-visible coherent device-local memory");
+        memory = dev.allocateMemoryUnique({req.size, i});
+        dev.bindBufferMemory(*buffer, *memory, 0);
+        ptr = dev.mapMemory(*memory, 0, size);
+    }
+    ~Buffer() { device.unmapMemory(*memory); }
+    Buffer(const Buffer&) = delete;
+};
+
+void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations) {
+    vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
+    auto instance = vk::createInstanceUnique({{}, &app});
+    vk::PhysicalDevice gpu;
+    for (auto candidate : instance->enumeratePhysicalDevices()) {
+        if (selector == "software" ? candidate.getProperties().deviceType == vk::PhysicalDeviceType::eCpu :
+                                     pci_address(candidate) == selector && !selector.empty()) {
+            require(!gpu, "ambiguous Vulkan device");
+            gpu = candidate;
+        }
+    }
+    require(bool(gpu), "requested Vulkan device unavailable: " + selector);
+    auto props = gpu.getProperties();
+    std::cout << "device " << props.deviceName << " pci " << pci_address(gpu) << '\n';
+    const auto families = gpu.getQueueFamilyProperties();
+    U32 family = 0;
+    for (; family < families.size(); ++family)
+        if (families[family].queueFlags & vk::QueueFlagBits::eCompute) break;
+    require(family < families.size(), "compute queue unavailable");
+    float priority = 1.f;
+    vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
+    auto dev = gpu.createDeviceUnique({{}, 1, &qinfo});
+    auto queue = dev->getQueue(family, 0);
+
+    Buffer weights(*dev, gpu, f.weights.size());
+    std::memcpy(weights.ptr, f.weights.data(), f.weights.size());
+    using namespace ik2_iq::host;
+    const size_t tableBytes = sizeof(iq2xxs_grid) + sizeof(iq2xs_grid) + sizeof(iq1s_grid);
+    Buffer tables(*dev, gpu, tableBytes);
+    auto* dest = static_cast<uint8_t*>(tables.ptr);
+    std::memcpy(dest, iq2xxs_grid, sizeof(iq2xxs_grid));
+    dest += sizeof(iq2xxs_grid);
+    std::memcpy(dest, iq2xs_grid, sizeof(iq2xs_grid));
+    std::memcpy(dest + sizeof(iq2xs_grid), iq1s_grid, sizeof(iq1s_grid));
+
+    const U32 x = 0, xq = f.dim, gate = xq + f.dim + f.dim / 32, up = gate + f.ff;
+    const U32 hidden = up + f.ff, hq = hidden + f.ff, out = hq + f.ff + f.ff / 32;
+    Buffer scratch(*dev, gpu, (out + f.dim) * sizeof(float));
+    std::memcpy(scratch.ptr, f.input.data(), f.dim * sizeof(float));
+    const auto stage = vk::ShaderStageFlagBits::eCompute;
+    std::array<vk::DescriptorSetLayoutBinding,3> bindings;
+    for (U32 i = 0; i < bindings.size(); ++i) bindings[i] = vk::DescriptorSetLayoutBinding(i, storage, 1, stage);
+    auto descLayout = dev->createDescriptorSetLayoutUnique({{}, bindings});
+    vk::PushConstantRange constants(stage, 0, sizeof(Params));
+    auto layout = dev->createPipelineLayoutUnique({{}, *descLayout, constants});
+    const fs::path shader = MAYA_EXPERT_SPV;
+    const auto code = load<U32>(shader, fs::file_size(shader) / 4);
+    auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
+    std::array<vk::UniquePipeline,3> pipelines;
+    for (U32 op = 0; op < pipelines.size(); ++op) {
+        vk::SpecializationMapEntry entry(0, 0, sizeof(op));
+        vk::SpecializationInfo spec(1, &entry, sizeof(op), &op);
+        vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
+        pipelines[op] = dev->createComputePipelineUnique({}, {{}, shaderStage, *layout}).value;
+    }
+    vk::DescriptorPoolSize poolSize(storage, 3);
+    auto pool = dev->createDescriptorPoolUnique({{}, 1, poolSize});
+    auto set = dev->allocateDescriptorSets({*pool, *descLayout}).front();
+    const vk::Buffer handles[] = {*weights.buffer, *tables.buffer, *scratch.buffer};
+    for (U32 i = 0; i < 3; ++i) {
+        vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
+        dev->updateDescriptorSets(vk::WriteDescriptorSet(set, i, 0, 1, storage, nullptr, &info), {});
+    }
+    auto cmdPool = dev->createCommandPoolUnique({{}, family});
+    auto cmd = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
+    auto fence = dev->createFenceUnique({});
+    cmd.begin(vk::CommandBufferBeginInfo{});
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, set, {});
+    auto barrier = [&](auto srcStage, auto dstStage, auto srcAccess, auto dstAccess) {
+        cmd.pipelineBarrier(srcStage, dstStage, {}, vk::MemoryBarrier(srcAccess, dstAccess), {}, {});
+    };
+    auto dispatch = [&](U32 op, U32 groups, Params p) {
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipelines[op]);
+        cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
+        cmd.dispatch(groups, 1, 1);
+        barrier(compute, compute, writeAccess, readAccess | writeAccess);
+    };
+    barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
+    dispatch(0, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0});
+    dispatch(1, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
+    dispatch(1, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
+    dispatch(2, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
+    dispatch(0, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
+    dispatch(1, f.dim, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
+    barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
+    cmd.end();
+    vk::SubmitInfo submit({}, {}, cmd);
+    measure(iterations, [&] {
+        dev->resetFences(*fence);
+        queue.submit(submit, *fence);
+        require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
+    });
+    auto* words = static_cast<float*>(scratch.ptr);
+    save(output.string() + ".hidden", words + hidden, f.ff);
+    save(output, words + out, f.dim);
+}
+}
+int main(int argc, char** argv) try {
+    require(argc == 5, "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS");
+    run(Fixture(argv[1]), argv[2], argv[3], std::stoi(argv[4]));
+    return 0;
+} catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+
