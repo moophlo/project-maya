@@ -1,7 +1,7 @@
 name: Check DeepSeek Vulkan expert
 on:
   push:
-    branches: [vulkan-ds4]
+    branches: [vulkan-ds4, vulkan-ds4-expert-tuning]
     paths:
       - src/ds4/vulkan/**
       - tools/ds4/vulkan_expert.py
@@ -40,9 +40,13 @@ jobs:
               dir="$RUNNER_TEMP/$gate-$down"
               python3 tools/ds4/vulkan_expert.py synthetic "$dir" --gate "$gate" --down "$down"
               "$bin/maya-ds4-expert-reference" "$dir" "$dir/ref"
-              "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/result" software 2 2>&1 | tee "$dir/validation.log"
-              if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/validation.log"; then exit 1; fi
-              python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/result"
+              for variant in baseline specialized fused; do
+                for clock in "" "--gpu-time"; do
+                  "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/result" software 2 "$variant" ${clock:+$clock} 2>&1 | tee "$dir/validation.log"
+                  if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/validation.log"; then exit 1; fi
+                  python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/result"
+                done
+              done
             done
           done
       - name: Package native Linux probes and shader

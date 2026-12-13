@@ -52,7 +52,7 @@ struct Buffer {
     Buffer(const Buffer&) = delete;
 };
 
-void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations) {
+void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime) {
     vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
     auto instance = vk::createInstanceUnique({{}, &app});
     vk::PhysicalDevice gpu;
@@ -100,13 +100,21 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     const fs::path shader = MAYA_EXPERT_SPV;
     const auto code = load<U32>(shader, fs::file_size(shader) / 4);
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
-    std::array<vk::UniquePipeline,3> pipelines;
-    for (U32 op = 0; op < pipelines.size(); ++op) {
-        vk::SpecializationMapEntry entry(0, 0, sizeof(op));
-        vk::SpecializationInfo spec(1, &entry, sizeof(op), &op);
+    auto pipeline = [&](U32 operation, U32 format) {
+        const std::array<U32, 2> data = {operation, format};
+        const std::array<vk::SpecializationMapEntry, 2> entries = {
+            vk::SpecializationMapEntry(0, 0, sizeof(U32)), vk::SpecializationMapEntry(1, sizeof(U32), sizeof(U32))};
+        vk::SpecializationInfo spec(entries.size(), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
-        pipelines[op] = dev->createComputePipelineUnique({}, {{}, shaderStage, *layout}).value;
-    }
+        return dev->createComputePipelineUnique({}, {{}, shaderStage, *layout}).value;
+    };
+    const bool fused = variant == "fused";
+    const bool specialize = fused || variant == "specialized";
+    require(specialize || variant == "baseline", "unknown expert variant: " + variant);
+    auto quant = pipeline(0, 0);
+    auto gateUp = pipeline(fused ? 3 : 1, specialize ? f.gate_type : 0);
+    auto down = pipeline(1, specialize ? f.down_type : 0);
+    auto activation = fused ? vk::UniquePipeline{} : pipeline(2, 0);
     vk::DescriptorPoolSize poolSize(storage, 3);
     auto pool = dev->createDescriptorPoolUnique({{}, 1, poolSize});
     auto set = dev->allocateDescriptorSets({*pool, *descLayout}).front();
@@ -118,40 +126,74 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto cmdPool = dev->createCommandPoolUnique({{}, family});
     auto cmd = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
     auto fence = dev->createFenceUnique({});
+    vk::UniqueQueryPool timestamps;
+    const auto bits = families[family].timestampValidBits;
+    if (gpuTime) {
+        require(bits > 0, "queue does not support timestamps");
+        timestamps = dev->createQueryPoolUnique({{}, vk::QueryType::eTimestamp, 2});
+    }
     cmd.begin(vk::CommandBufferBeginInfo{});
+    if (gpuTime) {
+        cmd.resetQueryPool(*timestamps, 0, 2);
+        cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *timestamps, 0);
+    }
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, set, {});
     auto barrier = [&](auto srcStage, auto dstStage, auto srcAccess, auto dstAccess) {
         cmd.pipelineBarrier(srcStage, dstStage, {}, vk::MemoryBarrier(srcAccess, dstAccess), {}, {});
     };
-    auto dispatch = [&](U32 op, U32 groups, Params p) {
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipelines[op]);
+    auto dispatch = [&](vk::Pipeline kernel, U32 groups, Params p) {
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, kernel);
         cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
         cmd.dispatch(groups, 1, 1);
         barrier(compute, compute, writeAccess, readAccess | writeAccess);
     };
     barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
-    dispatch(0, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0});
-    dispatch(1, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
-    dispatch(1, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
-    dispatch(2, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
-    dispatch(0, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
-    dispatch(1, f.dim, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
+    dispatch(*quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0});
+    if (fused) {
+        dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit});
+    } else {
+        dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
+        dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
+        dispatch(*activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
+    }
+    dispatch(*quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
+    dispatch(*down, f.dim, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
     barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
+    if (gpuTime) cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, 1);
     cmd.end();
     vk::SubmitInfo submit({}, {}, cmd);
-    measure(iterations, [&] {
+    auto submitAndWait = [&] {
         dev->resetFences(*fence);
         queue.submit(submit, *fence);
         require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
-    });
+    };
+    if (gpuTime) {
+        const uint64_t mask = UINT64_MAX >> (64 - bits);
+        for (int i = -3; i < iterations; ++i) {
+            submitAndWait();
+            if (i < 0) continue;
+            uint64_t ticks[2];
+            auto status = dev->getQueryPoolResults(*timestamps, 0, 2, sizeof(ticks), ticks, sizeof(uint64_t),
+                                                   vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+            require(status == vk::Result::eSuccess, "GPU timestamps unavailable");
+            const auto elapsed = (ticks[1] - ticks[0]) & mask;
+            std::cout << "gpu_us " << double(elapsed) * props.limits.timestampPeriod / 1000.0 << '\n';
+        }
+    } else {
+        measure(iterations, submitAndWait);
+    }
     auto* words = static_cast<float*>(scratch.ptr);
     save(output.string() + ".hidden", words + hidden, f.ff);
     save(output, words + out, f.dim);
 }
 }
 int main(int argc, char** argv) try {
-    require(argc == 5, "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS");
-    run(Fixture(argv[1]), argv[2], argv[3], std::stoi(argv[4]));
+    require(argc >= 5 && argc <= 7,
+            "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
+            "[baseline|specialized|fused] [--gpu-time]");
+    const int iterations = std::stoi(argv[4]);
+    require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
+    require(argc != 7 || std::string(argv[6]) == "--gpu-time", "expected --gpu-time");
+    run(Fixture(argv[1]), argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", argc == 7);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
-
