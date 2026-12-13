@@ -10,12 +10,13 @@ RUN set -eu; cd /tmp; while read -r hash path; do \
 WORKDIR /src
 COPY src/ds4/vulkan src/ds4/vulkan
 COPY src/ik2 src/ik2
+COPY third_party/ggml/ggml-common.h third_party/ggml/ggml-common.h
 RUN set -eu; mkdir -p /out/lib /out/bin; \
     glslangValidator -V --target-env vulkan1.2 -DMAYA_DIRECT=1 -DMAYA_PACKED_DOT=1 -DMAYA_SUBGROUP=1 \
         src/ds4/vulkan/expert.comp -o /out/routed-expert.spv; \
     spirv-val --target-env vulkan1.2 /out/routed-expert.spv; \
     g++ -O3 -DNDEBUG -std=c++17 -fPIC -shared -pthread -D__HIP_PLATFORM_AMD__ \
-        -DMAYA_ROUTED_SPV='"/opt/maya/routed-expert.spv"' -I/opt/rocm-7.2.1/include -Isrc/ik2 \
+        -DMAYA_ROUTED_SPV='"/opt/maya/routed-expert.spv"' -I/opt/rocm-7.2.1/include -Isrc/ik2 -Ithird_party/ggml \
         src/ds4/vulkan/runtime.cpp -L/opt/rocm-7.2.1/lib -lamdhip64 -lhsa-runtime64 -lvulkan \
         -Wl,-soname,libmaya-routed-vulkan.so -o /out/lib/libmaya-routed-vulkan.so; \
     g++ -O3 -DNDEBUG -std=c++17 -D__HIP_PLATFORM_AMD__ -I/opt/rocm-7.2.1/include \
