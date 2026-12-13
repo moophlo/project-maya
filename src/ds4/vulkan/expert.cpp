@@ -4,6 +4,9 @@
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#ifdef __linux__
+#include <time.h>
+#endif
 
 using namespace expert_test;
 namespace {
@@ -52,6 +55,34 @@ struct Buffer {
     Buffer(const Buffer&) = delete;
 };
 
+// The shader indexes IQ2 grids by a seven-bit sign pattern. The eighth sign
+// restores even parity. IQ1 grids use the two possible signed offsets.
+std::vector<uint64_t> signedCodebooks() {
+    using namespace ik2_iq::host;
+    std::vector<uint64_t> table;
+    table.reserve((std::size(iq2xxs_grid) + std::size(iq2xs_grid)) * 128 + std::size(iq1s_grid) * 2);
+    auto append = [&](const auto& grids, bool iq1) {
+        for (auto grid : grids) {
+            for (unsigned pattern = 0; pattern < (iq1 ? 2u : 128u); ++pattern) {
+                unsigned signs = pattern;
+                for (unsigned bit = 0; bit < 7; ++bit) signs ^= ((pattern >> bit) & 1u) << 7;
+                uint64_t packed = 0;
+                for (unsigned j = 0; j < 8; ++j) {
+                    int value = (grid >> (8 * j)) & 255;
+                    if (iq1) value = 8 * (value < 128 ? value : value - 256) + (pattern ? -1 : 1);
+                    else if ((signs >> j) & 1u) value = -value;
+                    packed |= uint64_t(uint8_t(value)) << (8 * j);
+                }
+                table.push_back(packed);
+            }
+        }
+    };
+    append(iq2xxs_grid, false);
+    append(iq2xs_grid, false);
+    append(iq1s_grid, true);
+    return table;
+}
+
 void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs) {
     vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
     auto instance = vk::createInstanceUnique({{}, &app});
@@ -74,9 +105,10 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
     const bool fuseQuant = variant == "subgroup-q8";
-    const bool tile = fuseQuant || variant == "subgroup8";
+    const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut";
+    const bool tile = fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
     const bool subgroup = tile || variant == "subgroup";
-    const bool packedDot = subgroup || variant == "packed";
+    const bool packedDot = lookup || subgroup || variant == "packed";
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
     vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
     const char* extensionNames[] = {VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
@@ -127,13 +159,19 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     Buffer weights(*dev, gpu, f.weights.size());
     std::memcpy(weights.ptr, f.weights.data(), f.weights.size());
     using namespace ik2_iq::host;
-    const size_t tableBytes = sizeof(iq2xxs_grid) + sizeof(iq2xs_grid) + sizeof(iq1s_grid);
+    const auto expanded = lookup ? signedCodebooks() : std::vector<uint64_t>{};
+    const size_t tableBytes = lookup ? expanded.size() * sizeof(uint64_t) :
+                                     sizeof(iq2xxs_grid) + sizeof(iq2xs_grid) + sizeof(iq1s_grid);
     Buffer tables(*dev, gpu, tableBytes);
-    auto* dest = static_cast<uint8_t*>(tables.ptr);
-    std::memcpy(dest, iq2xxs_grid, sizeof(iq2xxs_grid));
-    dest += sizeof(iq2xxs_grid);
-    std::memcpy(dest, iq2xs_grid, sizeof(iq2xs_grid));
-    std::memcpy(dest + sizeof(iq2xs_grid), iq1s_grid, sizeof(iq1s_grid));
+    if (lookup) {
+        std::memcpy(tables.ptr, expanded.data(), tableBytes);
+    } else {
+        auto* dest = static_cast<uint8_t*>(tables.ptr);
+        std::memcpy(dest, iq2xxs_grid, sizeof(iq2xxs_grid));
+        dest += sizeof(iq2xxs_grid);
+        std::memcpy(dest, iq2xs_grid, sizeof(iq2xs_grid));
+        std::memcpy(dest + sizeof(iq2xs_grid), iq1s_grid, sizeof(iq1s_grid));
+    }
 
     const U32 x = 0, xq = f.dim, gate = xq + f.dim + f.dim / 32, up = gate + f.ff;
     const U32 hidden = up + f.ff, hq = hidden + f.ff, out = hq + f.ff + f.ff / 32;
@@ -151,12 +189,14 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
         const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        const std::array<U32, 4> data = {operation, format, threads, rows};
-        std::array<vk::SpecializationMapEntry, 4> entries;
-        for (U32 i = 0; i < entries.size(); ++i)
-            entries[i] = vk::SpecializationMapEntry(i, i * sizeof(U32), sizeof(U32));
-        const U32 n = subgroup ? 4 : 2;
-        vk::SpecializationInfo spec(n, entries.data(), n * sizeof(U32), data.data());
+        const std::array<U32, 5> data = {operation, format, threads, rows, U32(lookup)};
+        std::vector<vk::SpecializationMapEntry> entries;
+        auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
+        map(0);
+        map(1);
+        if (subgroup) { map(2); map(3); }
+        if (packedDot) map(4);
+        vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
         if (subgroup) {
             shaderStage.pNext = &subgroupInfo;
@@ -245,7 +285,17 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
             std::cout << "gpu_us " << double(elapsed) * props.limits.timestampPeriod / 1000.0 << '\n';
         }
     } else {
+#ifdef __linux__
+        timespec before{}, after{};
+        const bool timed = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before) == 0;
+#endif
         measure(iterations, submitAndWait);
+#ifdef __linux__
+        if (timed && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after) == 0) {
+            const double us = (after.tv_sec - before.tv_sec) * 1e6 + (after.tv_nsec - before.tv_nsec) / 1e3;
+            std::cout << "thread_cpu_us_per_call " << us / (iterations + 3) << '\n';
+        }
+#endif
     }
     auto* words = static_cast<float*>(scratch.ptr);
     save(output.string() + ".hidden", words + hidden, f.ff);
@@ -255,7 +305,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|subgroup|subgroup8|subgroup-q8] [--gpu-time] [--poll-us N]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup-q8] [--gpu-time] [--poll-us N]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false;

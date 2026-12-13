@@ -9,6 +9,7 @@
 // OpSDotKHR, PackedVectorFormat4x8BitKHR. Works with the Vulkan SDK in Ubuntu 24.04.
 spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6018, 6019], id = 4450)
 int dotI8x4(int a, int b, spirv_literal int packedFormat);
+layout(constant_id = 4) const bool lookupSigns = false;
 shared uint quantBytes[32];
 
 uint signedCodes(uint grid, uint signs, int delta) {
@@ -94,7 +95,16 @@ float dot32(uint block, uint group, uint x) {
         }
 #ifdef MAYA_PACKED_DOT
         for (uint word = 0; word < 2; ++word) {
-            uint codes = signedCodes(grids[2 * index + word], signs >> (4 * word), delta);
+            uint codes;
+            if (lookupSigns) {
+                // IQ2_XXS and IQ2_XS have 128 sign patterns per entry. IQ1_M
+                // follows their 768 grids and has two delta choices per entry.
+                uint entry = weightFormat() == 29 ? 768u * 128u + 2u * (index - 768u) + uint(delta < 0)
+                                                  : index * 128u + (signs & 127u);
+                codes = grids[2 * entry + word];
+            } else {
+                codes = signedCodes(grids[2 * index + word], signs >> (4 * word), delta);
+            }
             uint activation = data[p.src + x / 4 + octet * 2 + word];
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);
         }

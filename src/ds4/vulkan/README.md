@@ -36,3 +36,7 @@ Append `--gpu-time` after the variant to measure the command buffer with device
 timestamps. The ordinary run measures wall time from submission through fence
 completion. Compare wall time across HIP and Vulkan. Compare device timestamps
 across Vulkan variants. Each measurement excludes setup and weight upload.
+
+The experimental `subgroup` path uses native subgroup reductions. `subgroup8` groups eight matrix rows in one workgroup. Both request full compute subgroups and a supported width as close to 32 as possible. `subgroup-q8` additionally fuses hidden quantization. Compare it separately since this changes the number of rows computed by each subgroup. `packed-lut` and `subgroup8-lut` precompute the signed INT8 codebook once. The expanded table uses 800 KiB and can be shared across experts. All variants read the same GGUF weight bytes.
+
+The default wait blocks on a Vulkan fence. Append `--poll-us 100` to poll the fence for up to 100 microseconds before blocking. On Linux, ordinary timing runs also report average submitting-thread CPU time per call, including three warmups and the cost of emitting the samples. Collect device timestamps in a separate run.
