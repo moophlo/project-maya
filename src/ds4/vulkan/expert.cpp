@@ -83,7 +83,7 @@ std::vector<uint64_t> signedCodebooks() {
     return table;
 }
 
-void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial) {
+void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead) {
     const auto& f = fixtures.front();
     const U32 expertCount = U32(fixtures.size());
     const bool grid = expertCount > 1 && !serial;
@@ -121,6 +121,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool subgroup = tile || variant == "subgroup";
     const bool packedDot = lookup || subgroup || variant == "packed";
     require(expertCount == 1 || (subgroup && !fuseQuant), "multi-expert probe needs an unfused-Q8 subgroup variant");
+    require(!streamRead || (tile && !serial && !stageTime), "stream diagnostic requires a tiled, non-serial kernel");
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
     vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
     const char* extensionNames[] = {VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
@@ -200,7 +201,11 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const U32 x = 0, xq = f.dim, gate = xq + f.dim + f.dim / 32, up = gate + f.ff;
     const U32 hidden = up + f.ff, hq = hidden + f.ff, out = hq + f.ff + f.ff / 32;
     const U32 scratchStride = out + f.dim;
-    Buffer scratch(*dev, gpu, expertCount * scratchStride * sizeof(float));
+    const U32 weightWords = U32(expertCount * f.weights.size() / sizeof(U32));
+    const U32 wordsPerWorkgroup = width * 8 * 16;
+    const U32 readGroups = (weightWords + wordsPerWorkgroup - 1) / wordsPerWorkgroup;
+    const U32 scratchWords = std::max(expertCount * scratchStride, streamRead ? readGroups * 8 : 0u);
+    Buffer scratch(*dev, gpu, size_t(scratchWords) * sizeof(float));
     std::memcpy(scratch.ptr, f.input.data(), f.dim * sizeof(float));
     const auto stage = vk::ShaderStageFlagBits::eCompute;
     std::array<vk::DescriptorSetLayoutBinding,3> bindings;
@@ -239,6 +244,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool fused = packedDot || variant == "fused";
     const bool specialize = fused || variant == "specialized";
     require(specialize || variant == "baseline", "unknown expert variant: " + variant);
+    auto readKernel = streamRead ? pipeline(5, 0) : vk::UniquePipeline{};
     auto quant = pipeline(0, 0);
     const U32 downRows = tile32 ? 32 : (tile ? 8 : 1);
     const U32 gateRows = fuseQuant ? 32 : downRows;
@@ -288,24 +294,37 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             p.weightGroups = (f.dim / 32) * f.ff;
             cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
             cmd.dispatch(groups, grid && !sharedOutput ? expertCount : 1u, 1);
-            barrier(compute, compute, writeAccess, readAccess | writeAccess);
+            if (scoped && (kernel != *down)) {
+                vk::BufferMemoryBarrier dependency(writeAccess, readAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                                   *scratch.buffer, 0, VK_WHOLE_SIZE);
+                cmd.pipelineBarrier(compute, compute, {}, {}, dependency, {});
+            } else if (!scoped) {
+                barrier(compute, compute, writeAccess, readAccess | writeAccess);
+            }
             if (stageTime) {
                 stageNames.emplace_back(name);
                 cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, usedQueries++);
             }
         };
         barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
-        dispatch("input_q8", *quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0}, true, true);
-        if (fused) {
-            dispatch("gate_up", *gateUp, f.ff / gateRows,
-                     {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff}, true);
+        if (streamRead) {
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *readKernel);
+            const Params params{weightWords, 0, 0, 0, 0, 0, 0};
+            cmd.pushConstants(*layout, stage, 0, sizeof(params), &params);
+            cmd.dispatch(readGroups, 1, 1);
         } else {
-            dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
-            dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
-            dispatch("activation", *activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
+            dispatch("input_q8", *quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0}, true, true);
+            if (fused) {
+                dispatch("gate_up", *gateUp, f.ff / gateRows,
+                         {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff}, true);
+            } else {
+                dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
+                dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
+                dispatch("activation", *activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
+            }
+            if (!fuseQuant) dispatch("hidden_q8", *quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
+            dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
         }
-        if (!fuseQuant) dispatch("hidden_q8", *quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
-        dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
         barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
         if (gpuTime) {
             if (stageTime) stageNames.emplace_back("completion");
@@ -360,6 +379,20 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         }
 #endif
     }
+    if (streamRead) {
+        U32 expected = 0, actual = 0;
+        // The modeled bandwidth test also checks every byte it reads.
+        for (size_t i = 0; i < size_t(weightWords) * 4; i += 4) {
+            U32 word;
+            std::memcpy(&word, static_cast<const uint8_t*>(weights.ptr) + i, sizeof(word));
+            expected ^= word;
+        }
+        auto partials = static_cast<const U32*>(scratch.ptr);
+        for (size_t i = 0; i < readGroups * 8; ++i) actual ^= partials[i];
+        require(actual == expected, "stream read checksum mismatch");
+        std::cout << "verified_read_bytes " << size_t(weightWords) * 4 << '\n';
+        return;
+    }
     auto* words = static_cast<float*>(scratch.ptr);
     for (U32 i = 0; i < expertCount; ++i) {
         const auto dest = expert_output(output, i);
@@ -371,10 +404,10 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
-    bool gpuTime = false, stageTime = false, computeOnly = false, serial = false;
+    bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
     std::vector<Fixture> fixtures;
     append_expert(fixtures, argv[1]);
     int pollUs = 0;
@@ -384,12 +417,14 @@ int main(int argc, char** argv) try {
         else if (option == "--stage-time") stageTime = gpuTime = true;
         else if (option == "--compute-queue") computeOnly = true;
         else if (option == "--expert" && i + 1 < argc) append_expert(fixtures, argv[++i]);
+        else if (option == "--scoped-barriers") scoped = true;
+        else if (option == "--stream-read") streamRead = true;
         else if (option == "--serial-experts") serial = true;
         else if (option == "--poll-us" && i + 1 < argc) {
             pollUs = std::stoi(argv[++i]);
             require(pollUs >= 0 && pollUs <= 1000, "poll limit must be in [0,1000] us");
         } else throw std::runtime_error("unknown or incomplete option: " + option);
     }
-    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial);
+    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial, scoped, streamRead);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

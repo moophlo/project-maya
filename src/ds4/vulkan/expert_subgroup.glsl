@@ -2,6 +2,8 @@
 // assigns one or several rows to each workgroup. Decode GGUF weights in place.
 layout(constant_id = 3) const uint rowsPerGroup = 1;
 shared float hiddenTile[32];
+// Same storage binding, with aligned vector loads for the bandwidth diagnostic.
+layout(set=0, binding=0, std430) readonly buffer WeightVectors { uvec4 weight4[]; };
 
 void quantize32(vec4 v, uint dst, uint width, uint block) {
     uint lane = gl_SubgroupInvocationID;
@@ -17,6 +19,18 @@ void quantize32(vec4 v, uint dst, uint width, uint block) {
 void main() {
     uint group = gl_WorkGroupID.x;
     uint lane = gl_SubgroupInvocationID;
+    if (operation == 5) {
+        uint vectors = p.cols / 4;
+        uvec4 acc = uvec4(0);
+        uint first = group * gl_WorkGroupSize.x * 4 + gl_LocalInvocationIndex;
+        for (uint j = 0; j < 4; ++j) {
+            uint at = first + j * gl_WorkGroupSize.x;
+            if (at < vectors) acc ^= weight4[at];
+        }
+        uint digest = subgroupXor(acc.x ^ acc.y ^ acc.z ^ acc.w);
+        if (lane == 0) data[group * gl_NumSubgroups + gl_SubgroupID] = digest;
+        return;
+    }
     if (operation == 0) {
         vec4 v = vec4(0);
         if (lane < 8) {
