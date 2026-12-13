@@ -2,7 +2,31 @@
 
 This experimental target computes one routed FFN expert for one decode input. It accepts the same gate, up and down tensor bytes as the DS4 GGUF pack, including mixed IQ1_M, IQ2_XXS and IQ2_XS layers. The Vulkan device performs activation quantization in groups of 32, the gate and up projections, clamped SwiGLU, hidden quantization and the down projection. The existing ggml codebooks are shared with the scalar reference. The Vulkan shader decodes the original packed weights.
 
-The executable takes an explicit PCI address for hardware or `software` for the CPU Vulkan driver used in CI. The initial implementation uses coherent, CPU-visible device-local buffers. It allocates storage for one expert and keeps weights resident between samples. A serving backend will also need attention, KV state, routing, expert placement and transfers, plus model-level output and concurrency tests.
+The executable takes an explicit PCI address for hardware or `software` for the CPU Vulkan driver used in CI. The initial implementation uses coherent, CPU-visible device-local buffers. It allocates storage for one expert and keeps weights resident between samples. The serving integration below shares Maya’s existing attention, KV state, routing and expert placement.
+
+## Run the routed backend in the Maya server
+
+Build the DS4 HIP engine with `MAYA_DS4_ROUTED_VULKAN=ON` or use the image
+built from `docker/routed-vulkan.Dockerfile`. Set the environment variable
+`MAYA_DS4_ROUTED_VULKAN=1` to execute eligible routed expert projections on
+Vulkan during generation. The same image uses HIP for these projections with
+`MAYA_DS4_ROUTED_VULKAN=0`. Attention, the draft model and the existing CPU
+expert path continue to use Maya's normal implementation.
+
+On Linux the plugin imports the existing ROCm expert, activation and output
+allocations through DMA-BUF on the GPU with the same PCI address. The shader
+reads Maya's live routing plan, groups matching weights across speculative
+rows and writes each selected expert's contribution back to its original
+lane. The server log records the PCI address, synchronization method,
+projected rows, GPU picks and unmapped picks. A run with active Vulkan
+projections has increasing GPU picks and zero unmapped picks.
+
+The default uses an external timeline when the HIP driver accepts it and
+a HIP stream callback otherwise. Set `MAYA_VK_SIGNAL_WORKER=1` to benchmark
+the optional persistent signal worker on the first stream when external
+timelines are unavailable. Measure it with the same prompts, model pack,
+expert profile and draft settings as the HIP control. The fixture timings
+below cover a narrower part of the inference path.
 
 ## Reproduce the comparison
 
