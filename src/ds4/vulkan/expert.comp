@@ -114,6 +114,7 @@ layout(constant_id = 10) const bool quartetCodes = false;
 layout(constant_id = 11) const uint fixedCols = 0;
 layout(constant_id = 12) const uint fixedWidth = 0;
 layout(constant_id = 13) const bool affineCodes = false;
+layout(constant_id = 16) const bool compactSigns = false;
 layout(constant_id = 15) const uint rowTile = 1;
 layout(constant_id = 14) const bool vectorActivations = false;
 layout(set=0, binding=2, std430) readonly buffer ActivationVectors { uvec4 activation4[]; };
@@ -160,6 +161,7 @@ float dotQuartets(uint matrix, uint group, uint x) {
                            uintBitsToFloat(data[inputBase()+matrixCols()+x/32]));
 }
 #else
+const bool compactSigns = false;
 uint matrixCols() { return p.cols; }
 #endif
 
@@ -259,7 +261,15 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
 #ifdef MAYA_PACKED_DOT
         for (uint word = 0; word < 2; ++word) {
             uint codes;
-            if (lookupSigns) {
+            if (compactSigns) {
+                if (weightFormat() == 29) {
+                    uint entry = 768 + 2*(index-768) + uint(delta < 0);
+                    codes = grids[2*entry+word];
+                } else {
+                    uint mask = grids[2*(768+4096+(signs&127))+word];
+                    codes = (codeWord(index,word)^mask) + (mask&0x01010101u);
+                }
+            } else if (lookupSigns) {
                 // IQ2_XXS and IQ2_XS have 128 sign patterns per entry. IQ1_M
                 // follows their 768 grids and has two delta choices per entry.
                 uint entry = weightFormat() == 29 ? 768u * 128u + 2u * (index - 768u) + uint(delta < 0)
