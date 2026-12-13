@@ -12,8 +12,8 @@ constexpr auto readAccess = vk::AccessFlagBits::eShaderRead;
 constexpr auto writeAccess = vk::AccessFlagBits::eShaderWrite;
 constexpr auto storage = vk::DescriptorType::eStorageBuffer;
 using U32 = uint32_t;
-struct Params { U32 cols, format, matrix, src, dst, up; float limit; };
-static_assert(sizeof(Params) == 28);
+struct Params { U32 cols, format, matrix, src, dst, up; float limit; U32 quantDst = 0, hiddenWidth = 0; };
+static_assert(sizeof(Params) == 36);
 
 std::string pci_address(vk::PhysicalDevice gpu) {
     for (const auto& ext : gpu.enumerateDeviceExtensionProperties()) {
@@ -52,7 +52,7 @@ struct Buffer {
     Buffer(const Buffer&) = delete;
 };
 
-void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime) {
+void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs) {
     vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
     auto instance = vk::createInstanceUnique({{}, &app});
     vk::PhysicalDevice gpu;
@@ -73,14 +73,20 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     require(family < families.size(), "compute queue unavailable");
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
-    const bool packedDot = variant == "packed";
+    const bool fuseQuant = variant == "subgroup-q8";
+    const bool tile = fuseQuant || variant == "subgroup8";
+    const bool subgroup = tile || variant == "subgroup";
+    const bool packedDot = subgroup || variant == "packed";
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
     vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
-    const char* dotExtension = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
+    const char* extensionNames[] = {VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
+    vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT sizeFeatures;
+    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroupInfo;
+    U32 width = 32;
     if (packedDot) {
         const auto extensions = gpu.enumerateDeviceExtensionProperties();
         require(std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) {
-            return std::strcmp(extension.extensionName, dotExtension) == 0;
+            return std::strcmp(extension.extensionName, extensionNames[0]) == 0;
         }), "packed mode needs VK_KHR_shader_integer_dot_product");
         auto available = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR>();
         require(available.get<vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR>().shaderIntegerDotProduct,
@@ -88,7 +94,32 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
         dotFeatures.shaderIntegerDotProduct = true;
         deviceInfo.pNext = &dotFeatures;
         deviceInfo.enabledExtensionCount = 1;
-        deviceInfo.ppEnabledExtensionNames = &dotExtension;
+        deviceInfo.ppEnabledExtensionNames = extensionNames;
+        if (subgroup) {
+            require(std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) {
+                return std::strcmp(extension.extensionName, extensionNames[1]) == 0;
+            }), "subgroup path needs VK_EXT_subgroup_size_control");
+            auto features = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT>();
+            auto supported = features.get<vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT>();
+            require(supported.subgroupSizeControl && supported.computeFullSubgroups, "full subgroups unavailable");
+            auto properties = gpu.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT,
+                                                 vk::PhysicalDeviceSubgroupProperties>();
+            auto sizes = properties.get<vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT>();
+            auto sg = properties.get<vk::PhysicalDeviceSubgroupProperties>();
+            width = std::clamp(32u, sizes.minSubgroupSize, sizes.maxSubgroupSize);
+            const auto operations = vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eArithmetic;
+            require(width >= 8 && (sg.supportedOperations & operations) == operations &&
+                    bool(sizes.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute),
+                    "unsupported compute subgroup size or operations");
+            U32 waves = tile ? 8 : 1;
+            require(waves <= sizes.maxComputeWorkgroupSubgroups && waves * width <= props.limits.maxComputeWorkGroupInvocations &&
+                    waves * width <= props.limits.maxComputeWorkGroupSize[0], "workgroup too large for device");
+            sizeFeatures.subgroupSizeControl = sizeFeatures.computeFullSubgroups = true;
+            dotFeatures.pNext = &sizeFeatures;
+            deviceInfo.enabledExtensionCount = 2;
+            subgroupInfo.requiredSubgroupSize = width;
+            std::cout << "subgroup_width " << width << '\n';
+        }
     }
     auto dev = gpu.createDeviceUnique(deviceInfo);
     auto queue = dev->getQueue(family, 0);
@@ -115,23 +146,32 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     vk::PushConstantRange constants(stage, 0, sizeof(Params));
     auto layout = dev->createPipelineLayoutUnique({{}, *descLayout, constants});
     fs::path shader = MAYA_EXPERT_SPV;
-    if (packedDot) shader.replace_filename("expert-packed.spv");
+    if (packedDot) shader.replace_filename(subgroup ? "expert-subgroup.spv" : "expert-packed.spv");
     const auto code = load<U32>(shader, fs::file_size(shader) / 4);
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
-    auto pipeline = [&](U32 operation, U32 format) {
-        const std::array<U32, 2> data = {operation, format};
-        const std::array<vk::SpecializationMapEntry, 2> entries = {
-            vk::SpecializationMapEntry(0, 0, sizeof(U32)), vk::SpecializationMapEntry(1, sizeof(U32), sizeof(U32))};
-        vk::SpecializationInfo spec(entries.size(), entries.data(), sizeof(data), data.data());
+    auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
+        const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
+        const std::array<U32, 4> data = {operation, format, threads, rows};
+        std::array<vk::SpecializationMapEntry, 4> entries;
+        for (U32 i = 0; i < entries.size(); ++i)
+            entries[i] = vk::SpecializationMapEntry(i, i * sizeof(U32), sizeof(U32));
+        const U32 n = subgroup ? 4 : 2;
+        vk::SpecializationInfo spec(n, entries.data(), n * sizeof(U32), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
+        if (subgroup) {
+            shaderStage.pNext = &subgroupInfo;
+            shaderStage.flags = vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroupsEXT;
+        }
         return dev->createComputePipelineUnique({}, {{}, shaderStage, *layout}).value;
     };
     const bool fused = packedDot || variant == "fused";
     const bool specialize = fused || variant == "specialized";
     require(specialize || variant == "baseline", "unknown expert variant: " + variant);
     auto quant = pipeline(0, 0);
-    auto gateUp = pipeline(fused ? 3 : 1, specialize ? f.gate_type : 0);
-    auto down = pipeline(1, specialize ? f.down_type : 0);
+    const U32 downRows = tile ? 8 : 1;
+    const U32 gateRows = fuseQuant ? 32 : downRows;
+    auto gateUp = pipeline(fuseQuant ? 4 : (fused ? 3 : 1), specialize ? f.gate_type : 0, gateRows);
+    auto down = pipeline(1, specialize ? f.down_type : 0, downRows);
     auto activation = fused ? vk::UniquePipeline{} : pipeline(2, 0);
     vk::DescriptorPoolSize poolSize(storage, 3);
     auto pool = dev->createDescriptorPoolUnique({{}, 1, poolSize});
@@ -168,14 +208,15 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
     dispatch(*quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0});
     if (fused) {
-        dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit});
+        dispatch(*gateUp, f.ff / gateRows,
+                 {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff});
     } else {
         dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
         dispatch(*gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
         dispatch(*activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
     }
-    dispatch(*quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
-    dispatch(*down, f.dim, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
+    if (!fuseQuant) dispatch(*quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
+    dispatch(*down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
     barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
     if (gpuTime) cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, 1);
     cmd.end();
@@ -183,6 +224,12 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto submitAndWait = [&] {
         dev->resetFences(*fence);
         queue.submit(submit, *fence);
+        if (pollUs > 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(pollUs);
+            do {
+                if (dev->getFenceStatus(*fence) == vk::Result::eSuccess) return;
+            } while (std::chrono::steady_clock::now() < until);
+        }
         require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
     };
     if (gpuTime) {
@@ -206,12 +253,21 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 }
 }
 int main(int argc, char** argv) try {
-    require(argc >= 5 && argc <= 7,
+    require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed] [--gpu-time]");
+            "[baseline|specialized|fused|packed|subgroup|subgroup8|subgroup-q8] [--gpu-time] [--poll-us N]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
-    require(argc != 7 || std::string(argv[6]) == "--gpu-time", "expected --gpu-time");
-    run(Fixture(argv[1]), argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", argc == 7);
+    bool gpuTime = false;
+    int pollUs = 0;
+    for (int i = 6; i < argc; ++i) {
+        const std::string option = argv[i];
+        if (option == "--gpu-time") gpuTime = true;
+        else if (option == "--poll-us" && i + 1 < argc) {
+            pollUs = std::stoi(argv[++i]);
+            require(pollUs >= 0 && pollUs <= 1000, "poll limit must be in [0,1000] us");
+        } else throw std::runtime_error("unknown or incomplete option: " + option);
+    }
+    run(Fixture(argv[1]), argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

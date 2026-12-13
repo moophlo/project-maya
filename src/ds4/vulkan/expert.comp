@@ -1,4 +1,9 @@
 #version 450
+#ifdef MAYA_SUBGROUP
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #ifdef MAYA_PACKED_DOT
 #extension GL_EXT_spirv_intrinsics : require
 // OpSDotKHR, PackedVectorFormat4x8BitKHR. Works with the Vulkan SDK in Ubuntu 24.04.
@@ -22,7 +27,11 @@ uint signedCodes(uint grid, uint signs, int delta) {
 #endif
 // One specialization per operation. Scratch offsets are in 32-bit words,
 // matrix offsets in bytes. No subgroup size or optional numeric type required.
+#ifdef MAYA_SUBGROUP
+layout(local_size_x_id = 2) in;
+#else
 layout(local_size_x = 32) in;
+#endif
 layout(constant_id = 0) const uint operation = 0;
 layout(constant_id = 1) const uint staticFormat = 0;
 layout(set=0, binding=0, std430) readonly buffer Weights { uint weights[]; };
@@ -31,6 +40,7 @@ layout(set=0, binding=2, std430) buffer Scratch { uint data[]; };
 layout(push_constant) uniform Params {
     uint cols, format, matrix, src, dst, up;
     float limit;
+    uint quantDst, hiddenWidth;
 } p;
 shared float values[32];
 shared float upValues[32];
@@ -104,6 +114,9 @@ float dot32(uint block, uint group, uint x) {
     return float(sum) * (d * uintBitsToFloat(data[p.src + p.cols + x / 32]));
 }
 
+#ifdef MAYA_SUBGROUP
+#include "expert_subgroup.glsl"
+#else
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint row = gl_WorkGroupID.x;
@@ -158,3 +171,4 @@ void main() {
         data[p.dst + i] = floatBitsToUint(swiglu(uintBitsToFloat(data[p.src + i]), uintBitsToFloat(data[p.up + i])));
     }
 }
+#endif
