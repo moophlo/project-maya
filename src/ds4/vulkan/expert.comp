@@ -125,14 +125,14 @@ float dotAffine(uint matrix, uint group, uint x) {
     bool iq1 = weightFormat() == 29;
     int sums[2] = int[2](0, 0);
     uint inputWord = inputBase()+x/4;
-    for (uint half = 0; half < 2; ++half) {
-        uvec4 activations = activation4[inputWord/4+half];
+    for (uint part16 = 0; part16 < 2; ++part16) {
+        uvec4 activations = activation4[inputWord/4+part16];
         for (uint k = 0; k < 4; ++k) {
-            uint shift = half*4+k;
+            uint shift = part16*4+k;
             uint a = (b0>>shift)&0x01010101u, b = (b1>>shift)&0x01010101u, c = (b2>>shift)&0x01010101u;
             // Keep each byte centered on 128 throughout (no inter-byte carries).
             uint codes = iq1 ? (0x6f6f6f6fu+8*a+10*b+16*c) : (0x34343434u+33*a+51*b+68*c);
-            sums[half] += dotI8x4(int(codes^0x80808080u), int(activations[k]), 0);
+            sums[part16] += dotI8x4(int(codes^0x80808080u), int(activations[k]), 0);
         }
     }
     int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
