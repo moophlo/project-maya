@@ -40,3 +40,20 @@ across Vulkan variants. Each measurement excludes setup and weight upload.
 The experimental `subgroup` path uses native subgroup reductions. `subgroup8` groups eight matrix rows in one workgroup. Both request full compute subgroups and a supported width as close to 32 as possible. `subgroup-q8` additionally fuses hidden quantization. Compare it separately since this changes the number of rows computed by each subgroup. `packed-lut` and `subgroup8-lut` precompute the signed INT8 codebook once. The expanded table uses 800 KiB and can be shared across experts. `subgroup8-words` loads a sub-block’s indices in whole words, extracting the four octets from registers. `subgroup8-words-lut` combines this with the expanded table. All variants read the same GGUF weight bytes.
 
 The default wait blocks on a Vulkan fence. Append `--poll-us 100` to poll the fence for up to 100 microseconds before blocking. On Linux, ordinary timing runs also report average submitting-thread CPU time per call, including three warmups and the cost of emitting the samples. Collect device timestamps in a separate run.
+
+## Routed experts for a single token
+
+With `subgroup8-words` or `iq-planes`, append one `--expert DIRECTORY` per additional selected expert, up to eight in total. Supply the same token input, dimensions, quantization formats and clamp in each fixture. One dispatch quantizes the common input. The gate/up, hidden quantization and down dispatches span all experts in a second grid dimension. Output files retain each expert's separate contribution. The first is written to the output argument, and subsequent experts use suffixes `.1`, `.2` and so on. Each has a corresponding `.hidden` file.
+
+For a matched control, append `--serial-experts` to the Vulkan command. This submits and waits separately for each expert while keeping the same six blobs resident. The HIP reference accepts the same fixture list and calls Maya's existing group kernels. Timing for either grouped command is microseconds for the **whole group**. The probe computes the routed projections before weighting/summing expert outputs. Routing, attention and the rest of the model are outside this interval.
+
+```sh
+maya-ds4-vulkan-expert E19 vk.f32 0000:03:00.0 240 iq-planes \
+  --expert E42 --expert E101 --expert E166 --expert E251 --expert E337
+maya-ds4-hip-expert E19 hip.f32 0000:03:00.0 240 \
+  --expert E42 --expert E101 --expert E166 --expert E251 --expert E337
+```
+
+`iq-planes` reorganizes a matrix's original fields into contiguous index, sign and scale arrays during fixture upload. Its resident weight size matches the GGUF source. The probe reports the one-time CPU cost separately as `repack_us` and temporarily allocates one matrix blob per expert being converted (gate, up and down together). This conversion should be amortized when evaluating streamed workloads. The `iq-words-split2` and `iq-planes-split2` experiments divide a 32-value dot across two lanes and can change the order of floating-point summation.
+
+Use `--stage-time` to diagnose the duration between successive dispatch boundaries. These samples include the associated synchronization and timestamp overhead. Use a separate `--gpu-time` run for overall device time and ordinary runs for host latency. `--compute-queue` explicitly requests a compute-only queue family if available.
