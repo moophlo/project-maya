@@ -9,6 +9,7 @@ namespace expert_test {
 // together occupy 5,832 bytes, independent of the number of resident experts.
 struct QuartetTables {
     std::array<uint32_t, 81 * 16 + 81 * 2> gpu{};
+    std::array<std::array<uint32_t, 3>, 81 * 16 + 81 * 2> planes{};
     std::array<uint32_t, 256 * 128> xxs{};
     std::array<uint32_t, 512 * 128> xs{};
     std::array<uint32_t, 2048 * 2> iq1{};
@@ -26,6 +27,24 @@ struct QuartetTables {
                         gpu[1296 + base * 2 + pattern] |= uint32_t(uint8_t(deltaValue)) << (8 * j);
                     }
                 }
+            }
+        }
+        // A signed IQ2 value is exactly -76 + 33a + 51b + 68c.
+        // IQ1, including its delta, is exactly -17 + 8a + 10b + 16c.
+        // Keep the three one-bit selectors for four adjacent bytes in parallel.
+        for (size_t id = 0; id < gpu.size(); ++id) {
+            const bool iq1 = id >= 1296;
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned byte = (gpu[id] >> (8*j)) & 255;
+                int value = byte < 128 ? int(byte) : int(byte)-256;
+                unsigned code = 0;
+                for (; code < 8; ++code) {
+                    int a = code&1, b = (code>>1)&1, c = code>>2;
+                    if ((iq1 ? -17+8*a+10*b+16*c : -76+33*a+51*b+68*c) == value) break;
+                }
+                require(code != 8, "IQ coefficient has no exact bitplane encoding");
+                for (unsigned bit = 0; bit < 3; ++bit)
+                    planes[id][bit] |= ((code>>bit)&1) << (8*j);
             }
         }
         auto encode = [&](const auto& grids, auto& ids, bool ternary) {
@@ -59,13 +78,13 @@ inline uint16_t iq_half(const uint8_t* src) {
 inline uint32_t iq_word(const uint8_t* src) {
     return uint32_t(iq_half(src)) | uint32_t(iq_half(src+2)) << 16;
 }
-inline unsigned quartet_block(unsigned type) { return type == 29 ? 74 : 98; }
+inline unsigned quartet_block(unsigned type, bool affine) { return affine ? 106 : (type == 29 ? 74 : 98); }
 inline void repack_quartet_matrix(const uint8_t* src, uint8_t* dst, size_t blocks,
-                                  unsigned type, const QuartetTables& tables) {
+                                  unsigned type, const QuartetTables& tables, bool affine) {
     const size_t groups = 8 * blocks;
     const bool ternary = type == 29;
-    auto* metadata = dst + groups * 8;
-    auto* scales = metadata + groups * (ternary ? 1 : 4);
+    auto* metadata = dst + groups * (affine ? 12 : 8);
+    auto* scales = metadata + groups * ((ternary || affine) ? 1 : 4);
     for (size_t block = 0; block < blocks; ++block, src += block_size(type)) {
         uint16_t global = iq_half(src);
         if (ternary) {
@@ -76,6 +95,7 @@ inline void repack_quartet_matrix(const uint8_t* src, uint8_t* dst, size_t block
         for (unsigned g = 0; g < 8; ++g) {
             const size_t group = block * 8 + g;
             uint32_t low[2]{}, upper = 0;
+            std::array<uint32_t, 3> planes{};
             const uint32_t raw = type == 16 ? iq_word(src+6+g*8) : 0;
             for (unsigned octet = 0; octet < 4; ++octet) {
                 uint32_t ids;
@@ -90,19 +110,32 @@ inline void repack_quartet_matrix(const uint8_t* src, uint8_t* dst, size_t block
                 }
                 for (unsigned half = 0; half < 2; ++half) {
                     const unsigned j = 2*octet+half, id = (ids>>(16*half))&0xffff;
+                    if (affine) {
+                        auto& pattern = tables.planes[(ternary ? 1296 : 0) + id];
+                        for (unsigned bit = 0; bit < 3; ++bit) planes[bit] |= pattern[bit] << j;
+                        continue;
+                    }
                     low[j/4] |= (id&255) << (8*(j%4));
                     upper |= (id>>8) << (3*j);
                 }
             }
-            std::memcpy(dst+group*4, &low[0], 4);
-            std::memcpy(dst+(groups+group)*4, &low[1], 4);
+            if (affine) {
+                for (unsigned bit = 0; bit < 3; ++bit)
+                    std::memcpy(dst+(bit*groups+group)*4, &planes[bit], 4);
+            } else {
+                std::memcpy(dst+group*4, &low[0], 4);
+                std::memcpy(dst+(groups+group)*4, &low[1], 4);
+            }
             if (ternary) {
                 unsigned pair = iq_half(src+48+2*(g/2)) >> (6*(g%2));
                 metadata[group] = (pair&7) | (((pair>>3)&7)<<4);
             } else {
                 const unsigned scale = type == 16 ? 17*(raw>>28) : src[66+g];
-                upper |= scale << 24;
-                std::memcpy(metadata+group*4, &upper, 4);
+                if (affine) metadata[group] = scale;
+                else {
+                    upper |= scale << 24;
+                    std::memcpy(metadata+group*4, &upper, 4);
+                }
             }
         }
     }

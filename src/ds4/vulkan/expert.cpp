@@ -114,8 +114,10 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool fuseQuant = variant == "subgroup-q8";
     const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
     const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
-    const bool quartets = variant == "iq-quartets" || variant == "iq-quartets-shape";
-    const bool fixedShape = variant == "iq-planes-shape" || variant == "iq-quartets-shape";
+    const bool affine = variant == "iq-affine";
+    const bool vectors = variant == "iq-planes-vectors" || affine;
+    const bool quartets = affine || variant == "iq-quartets" || variant == "iq-quartets-shape";
+    const bool fixedShape = vectors || variant == "iq-planes-shape" || variant == "iq-quartets-shape";
     const bool planar = quartets || fixedShape || localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
     const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
     const bool wordLoads = planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
@@ -181,7 +183,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         residentSize = 0;
         for (size_t role = 0; role < offsets.size(); ++role) {
             offsets[role] = U32(residentSize);
-            residentSize += blocks * quartet_block(role == 2 ? f.down_type : f.gate_type);
+            residentSize += blocks * quartet_block(role == 2 ? f.down_type : f.gate_type, affine);
         }
     }
     std::cout << "resident_weight_bytes " << expertCount * residentSize << '\n'
@@ -195,7 +197,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             if (quartets) {
                 for (size_t role = 0; role < offsets.size(); ++role)
                     repack_quartet_matrix(expert.weights.data() + f.offset[role], dest + offsets[role], blocks,
-                                          role == 2 ? f.down_type : f.gate_type, *quartet);
+                                          role == 2 ? f.down_type : f.gate_type, *quartet, affine);
             } else {
                 const auto planes = make_iq_planes(expert);
                 std::memcpy(dest, planes.data(), planes.size());
@@ -250,14 +252,15 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             require(tableWords * sizeof(U32) + 1024 <= props.limits.maxComputeSharedMemorySize,
                     "insufficient shared memory for the IQ table");
         }
-        const std::array<U32, 13> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
+        const std::array<U32, 15> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
                                           U32(planar), split ? 2u : 1u, U32(grid), tableWords, U32(quartets),
-                                          fixedShape ? (operation == 1 ? f.ff : f.dim) : 0u, fixedShape ? width : 0u};
+                                          fixedShape ? (operation == 1 ? f.ff : f.dim) : 0u, fixedShape ? width : 0u,
+                                          U32(affine), U32(vectors)};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); map(10); map(11); map(12); }
+        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); map(10); map(11); map(12); map(13); map(14); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -430,7 +433,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;

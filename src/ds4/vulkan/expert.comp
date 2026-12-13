@@ -110,7 +110,33 @@ uint codeWord(uint index, uint word) {
 layout(constant_id = 10) const bool quartetCodes = false;
 layout(constant_id = 11) const uint fixedCols = 0;
 layout(constant_id = 12) const uint fixedWidth = 0;
+layout(constant_id = 13) const bool affineCodes = false;
+layout(constant_id = 14) const bool vectorActivations = false;
+layout(set=0, binding=2, std430) readonly buffer ActivationVectors { uvec4 activation4[]; };
 uint matrixCols() { return fixedCols == 0 ? p.cols : fixedCols; }
+
+float dotAffine(uint matrix, uint group, uint x) {
+    uint count = p.weightGroups, base = matrix/4 + group;
+    uint b0 = weights[base], b1 = weights[base+count], b2 = weights[base+2*count];
+    uint scales = byteAt(matrix + 12*count + group);
+    uint d = halfEven(matrix + 13*count + 2*(group/8));
+    bool iq1 = weightFormat() == 29;
+    int sums[2] = int[2](0, 0);
+    uint inputWord = inputBase()+x/4;
+    for (uint half = 0; half < 2; ++half) {
+        uvec4 activations = activation4[inputWord/4+half];
+        for (uint k = 0; k < 4; ++k) {
+            uint shift = half*4+k;
+            uint a = (b0>>shift)&0x01010101u, b = (b1>>shift)&0x01010101u, c = (b2>>shift)&0x01010101u;
+            // Keep each byte centered on 128 throughout (no inter-byte carries).
+            uint codes = iq1 ? (0x6f6f6f6fu+8*a+10*b+16*c) : (0x34343434u+33*a+51*b+68*c);
+            sums[half] += dotI8x4(int(codes^0x80808080u), int(activations[k]), 0);
+        }
+    }
+    int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
+    return float(total) * ((unpackHalf2x16(d).x * 0.125) *
+                           uintBitsToFloat(data[inputBase()+matrixCols()+x/32]));
+}
 
 float dotQuartets(uint matrix, uint group, uint x) {
     uint count = p.weightGroups;
@@ -135,6 +161,7 @@ uint matrixCols() { return p.cols; }
 
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
 #ifdef MAYA_SUBGROUP
+    if (affineCodes) return dotAffine(matrix, matrixGroup, x);
     if (quartetCodes) return dotQuartets(matrix, matrixGroup, x);
 #endif
     uint scaleBits, scales, aux = 0;
@@ -188,6 +215,14 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
         }
     }
 
+#ifdef MAYA_SUBGROUP
+    uvec4 q0, q1;
+    if (vectorActivations) {
+        uint at = (inputBase() + x/4)/4;
+        q0 = activation4[at];
+        q1 = activation4[at+1];
+    }
+#endif
     int halves[2] = int[2](0, 0);
     for (uint jPart = 0; jPart < 4 / laneParts; ++jPart) {
         uint octet = part * (4 / laneParts) + jPart;
@@ -221,6 +256,9 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
                 codes = signedCodes(codeWord(index, word), signs >> (4 * word), delta);
             }
             uint activation = data[inputBase() + x / 4 + octet * 2 + word];
+#ifdef MAYA_SUBGROUP
+            if (vectorActivations) activation = octet < 2 ? q0[octet*2+word] : q1[(octet-2)*2+word];
+#endif
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);
         }
 #else
