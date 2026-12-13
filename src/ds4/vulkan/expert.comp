@@ -42,7 +42,7 @@ layout(set=0, binding=2, std430) buffer Scratch { uint data[]; };
 layout(push_constant) uniform Params {
     uint cols, format, matrix, src, dst, up;
     float limit;
-    uint quantDst, hiddenWidth;
+    uint quantDst, hiddenWidth, weightGroups;
 } p;
 shared float values[32];
 shared float upValues[32];
@@ -68,10 +68,39 @@ uint wordEven(uint i) {
 }
 uint withParity(uint signs) { return signs | (uint(bitCount(signs) & 1) << 7); }
 
-float dot32(uint block, uint group, uint x) {
+#ifdef MAYA_SUBGROUP
+layout(constant_id = 6) const bool planeLayout = false;
+layout(constant_id = 7) const uint laneParts = 1;
+#else
+const bool planeLayout = false;
+const uint laneParts = 1;
+#endif
+
+float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
     uint scaleBits, scales, aux = 0;
     uint indices = 0, highBits = 0;
-    if (weightFormat() == 29) {
+    if (planeLayout) {
+        uint count = p.weightGroups, blockIndex = matrixGroup / 8;
+        indices = weights[matrix / 4 + matrixGroup];
+        if (weightFormat() == 29) {
+            highBits = halfEven(matrix + count * 4 + matrixGroup * 2);
+            uint scaleWord = (matrix + count * 6) / 4 + 2 * blockIndex;
+            uint lo = weights[scaleWord], hi = weights[scaleWord + 1];
+            scaleBits = ((lo >> 12) & 15) | ((lo >> 24) & 240) |
+                        ((hi >> 4) & 3840) | ((hi >> 16) & 61440);
+            uint pair = (group < 4 ? lo : hi) >> (16 * ((group / 2) % 2) + 6 * (group % 2));
+            scales = (pair & 7) | (((pair >> 3) & 7) << 4);
+        } else {
+            highBits = weights[matrix / 4 + count + matrixGroup];
+            scaleBits = halfEven(matrix + count * 8 + blockIndex * 2);
+            if (weightFormat() == 16) {
+                aux = highBits;
+                scales = (aux >> 28) * 17;
+            } else {
+                scales = byteAt(matrix + count * 8 + count / 4 + matrixGroup);
+            }
+        }
+    } else if (weightFormat() == 29) {
         uint lo = wordLoads ? weights[(block + 48) / 4] : wordAt(block + 48);
         uint hi = wordLoads ? weights[(block + 52) / 4] : wordAt(block + 52);
         scaleBits = ((lo >> 12) & 15) | ((lo >> 24) & 240) |
@@ -100,7 +129,8 @@ float dot32(uint block, uint group, uint x) {
     }
 
     int halves[2] = int[2](0, 0);
-    for (uint octet = 0; octet < 4; ++octet) {
+    for (uint jPart = 0; jPart < 4 / laneParts; ++jPart) {
+        uint octet = part * (4 / laneParts) + jPart;
         uint index, signs = 0;
         int delta = 0;
         if (weightFormat() == 29) {
@@ -185,8 +215,8 @@ void main() {
         precise float sum = 0.0, upSum = 0.0;
         for (uint g = lane; g < p.cols / 32; g += 32) {
             uint offset = rowOffset + (g / 8) * bytes;
-            sum += dot32(p.matrix + offset, g % 8, g * 32);
-            if (operation == 3) upSum += dot32(p.up + offset, g % 8, g * 32);
+            sum += dot32(p.matrix + offset, g % 8, g * 32, 0, 0, 0);
+            if (operation == 3) upSum += dot32(p.up + offset, g % 8, g * 32, 0, 0, 0);
         }
         values[lane] = sum;
         if (operation == 3) upValues[lane] = upSum;

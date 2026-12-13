@@ -32,10 +32,12 @@ void main() {
         uint row = group * rowsPerGroup + slot;
         uint base = row * (p.cols / 256) * bytes;
         precise float gate = 0.0, up = 0.0;
-        for (uint g = lane; g < p.cols / 32; g += gl_SubgroupSize) {
+        for (uint work = lane; work < (p.cols / 32) * laneParts; work += gl_SubgroupSize) {
+            uint g = work / laneParts, part = work % laneParts;
+            uint matrixGroup = row * (p.cols / 32) + g;
             uint offset = base + (g / 8) * bytes;
-            gate += dot32(p.matrix + offset, g % 8, g * 32);
-            if (operation != 1) up += dot32(p.up + offset, g % 8, g * 32);
+            gate += dot32(p.matrix + offset, g % 8, g * 32, p.matrix, matrixGroup, part);
+            if (operation != 1) up += dot32(p.up + offset, g % 8, g * 32, p.up, matrixGroup, part);
         }
         float result = subgroupAdd(gate);
         if (operation != 1) result = swiglu(result, subgroupAdd(up));

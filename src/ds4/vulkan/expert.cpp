@@ -1,4 +1,4 @@
-#include "fixture.hpp"
+#include "iq_planes.hpp"
 #include "ik2_iq_tables.h"
 #include <vulkan/vulkan.hpp>
 #include <cstring>
@@ -15,8 +15,8 @@ constexpr auto readAccess = vk::AccessFlagBits::eShaderRead;
 constexpr auto writeAccess = vk::AccessFlagBits::eShaderWrite;
 constexpr auto storage = vk::DescriptorType::eStorageBuffer;
 using U32 = uint32_t;
-struct Params { U32 cols, format, matrix, src, dst, up; float limit; U32 quantDst = 0, hiddenWidth = 0; };
-static_assert(sizeof(Params) == 36);
+struct Params { U32 cols, format, matrix, src, dst, up; float limit; U32 quantDst = 0, hiddenWidth = 0, weightGroups = 0; };
+static_assert(sizeof(Params) == 40);
 
 std::string pci_address(vk::PhysicalDevice gpu) {
     for (const auto& ext : gpu.enumerateDeviceExtensionProperties()) {
@@ -107,7 +107,9 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
     const bool fuseQuant = variant == "subgroup-q8";
-    const bool wordLoads = variant == "subgroup8-words" || variant == "subgroup8-words-lut";
+    const bool planar = variant == "iq-planes" || variant == "iq-planes-split2";
+    const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
+    const bool wordLoads = planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
     const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut" || variant == "subgroup8-words-lut";
     const bool tile = wordLoads || fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
     const bool subgroup = tile || variant == "subgroup";
@@ -160,7 +162,15 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto queue = dev->getQueue(family, 0);
 
     Buffer weights(*dev, gpu, f.weights.size());
-    std::memcpy(weights.ptr, f.weights.data(), f.weights.size());
+    if (planar) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto planes = make_iq_planes(f);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::cout << "repack_us " << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
+        std::memcpy(weights.ptr, planes.data(), planes.size());
+    } else {
+        std::memcpy(weights.ptr, f.weights.data(), f.weights.size());
+    }
     using namespace ik2_iq::host;
     const auto expanded = lookup ? signedCodebooks() : std::vector<uint64_t>{};
     const size_t tableBytes = lookup ? expanded.size() * sizeof(uint64_t) :
@@ -192,12 +202,12 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
         const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        const std::array<U32, 6> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads)};
+        const std::array<U32, 8> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads), U32(planar), split ? 2u : 1u};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); }
+        if (subgroup) { map(2); map(3); map(6); map(7); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -247,6 +257,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     };
     auto dispatch = [&](const char* name, vk::Pipeline kernel, U32 groups, Params p) {
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, kernel);
+        p.weightGroups = (f.dim / 32) * f.ff;
         cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
         cmd.dispatch(groups, 1, 1);
         barrier(compute, compute, writeAccess, readAccess | writeAccess);
@@ -324,7 +335,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false;
