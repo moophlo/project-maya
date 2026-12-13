@@ -61,6 +61,10 @@ jobs:
               python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/trits"
             done
           done
+          for opts in "--gpu-pack --pinned-source --verify-pack" "--dma-cache"; do
+            "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/cache" software 2 iq-format-hybrid $opts --admission-runs 2
+            python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/cache"
+          done
           for variant in baseline subgroup8-words; do
             "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/stages" software 2 "$variant" --stage-time 2>&1 | tee "$dir/stages.log"
             if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/stages.log"; then exit 1; fi

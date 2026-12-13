@@ -37,17 +37,20 @@ struct Buffer {
     vk::UniqueBuffer buffer;
     vk::Device device;
     void* ptr;
-    Buffer(vk::Device dev, vk::PhysicalDevice gpu, size_t size) : device(dev) {
+    Buffer(vk::Device dev, vk::PhysicalDevice gpu, size_t size, bool hostCache = false) : device(dev) {
         require(size <= gpu.getProperties().limits.maxStorageBufferRange, "descriptor range too large");
-        buffer = dev.createBufferUnique({{}, size, vk::BufferUsageFlagBits::eStorageBuffer});
+        buffer = dev.createBufferUnique({{}, size, vk::BufferUsageFlagBits::eStorageBuffer |
+                                           vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst});
         const auto req = dev.getBufferMemoryRequirements(*buffer);
         const auto mem = gpu.getMemoryProperties();
         const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
-                           vk::MemoryPropertyFlagBits::eDeviceLocal;
+                           (hostCache ? vk::MemoryPropertyFlagBits::eHostCached : vk::MemoryPropertyFlagBits::eDeviceLocal);
         U32 i = 0;
         for (; i < mem.memoryTypeCount; ++i)
             if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & flags) == flags) break;
-        require(i < mem.memoryTypeCount, "probe needs host-visible coherent device-local memory");
+        require(i < mem.memoryTypeCount, "requested coherent Vulkan memory type unavailable");
+        if (hostCache) std::cout << "pinned_heap_device_local "
+            << bool(mem.memoryHeaps[mem.memoryTypes[i].heapIndex].flags & vk::MemoryHeapFlagBits::eDeviceLocal) << '\n';
         memory = dev.allocateMemoryUnique({req.size, i});
         dev.bindBufferMemory(*buffer, *memory, 0);
         ptr = dev.mapMemory(*memory, 0, size);
@@ -138,6 +141,7 @@ std::vector<U32> mixedCodebooks(const QuartetTables& q) {
 
 struct Admission {
     int runs = 0;
+    bool pinnedSource = false, dmaCache = false;
     bool gpuPack = false, verify = false, hostStage = false, waveQ8 = false, fuseQ8 = false;
 };
 
@@ -176,6 +180,9 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             "layout tuning flags require iq-format-hybrid");
     require(!options.verify || options.gpuPack, "--verify-pack requires --gpu-pack");
     require(!(options.hostStage && options.gpuPack), "choose one pack implementation");
+    require(!options.pinnedSource || options.gpuPack || direct, "pinned GGUF source requires GPU pack or raw compute");
+    require(!options.dmaCache || (hybrid && !options.gpuPack && !options.pinnedSource && !options.hostStage),
+            "DMA cache requires a host-prepared resident layout");
     const bool fuseQuant = variant == "subgroup-q8" || options.fuseQ8;
     const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
     const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
@@ -261,7 +268,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     }
     std::cout << "resident_weight_bytes " << expertCount * residentSize << '\n'
               << "source_weight_bytes " << expertCount * f.weights.size() << '\n';
-    Buffer weights(*dev, gpu, expertCount * residentSize);
+    Buffer weights(*dev, gpu, expertCount * residentSize, direct && options.pinnedSource);
     auto prepareCpu = [&](U32 i, uint8_t* dest) {
         const auto& expert = fixtures[i];
         if (planar) {
@@ -474,7 +481,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     std::array<vk::UniquePipeline,3> packPipelines;
     vk::CommandBuffer packCommand;
     if (options.gpuPack) {
-        original = std::make_unique<Buffer>(*dev, gpu, expertCount * f.weights.size());
+        original = std::make_unique<Buffer>(*dev, gpu, expertCount * f.weights.size(), options.pinnedSource);
         const vk::Buffer handles[] = {*original->buffer, *tables.buffer, *weights.buffer};
         for (U32 i = 0; i < 3; ++i) {
             vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
@@ -503,12 +510,33 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             vk::MemoryBarrier(writeAccess, readAccess | vk::AccessFlagBits::eHostRead), {}, {});
         packCommand.end();
     }
+    if (options.dmaCache) {
+        original = std::make_unique<Buffer>(*dev, gpu, expertCount * residentSize, true);
+        packCommand = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
+        packCommand.begin(vk::CommandBufferBeginInfo{});
+        packCommand.copyBuffer(*original->buffer, *weights.buffer, vk::BufferCopy(0, 0, expertCount*residentSize));
+        packCommand.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, compute, {},
+            vk::MemoryBarrier(vk::AccessFlagBits::eTransferWrite, readAccess), {}, {});
+        packCommand.end();
+    }
     std::vector<uint8_t> hostStage(options.hostStage || options.verify ? residentSize : 0);
     using Clock = std::chrono::steady_clock;
     auto elapsedUs = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b-a).count(); };
-    for (int attempt = 0; attempt < std::max(1, options.runs); ++attempt) {
+    if (options.pinnedSource || options.dmaCache) {
         const auto start = Clock::now();
         for (U32 i = 0; i < expertCount; ++i) {
+            if (options.dmaCache) {
+                prepareCpu(i, static_cast<uint8_t*>(original->ptr) + i*residentSize);
+            } else {
+                auto* host = static_cast<uint8_t*>(direct ? weights.ptr : original->ptr);
+                std::memcpy(host+i*f.weights.size(), fixtures[i].weights.data(), f.weights.size());
+            }
+        }
+        std::cout << "host_cache_fill_us " << elapsedUs(start, Clock::now()) << '\n';
+    }
+    for (int attempt = 0; attempt < std::max(1, options.runs); ++attempt) {
+        const auto start = Clock::now();
+        if (!options.pinnedSource && !options.dmaCache) for (U32 i = 0; i < expertCount; ++i) {
             auto* dest = static_cast<uint8_t*>(weights.ptr) + i * residentSize;
             if (original) {
                 std::memcpy(static_cast<uint8_t*>(original->ptr) + i*f.weights.size(),
@@ -627,7 +655,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--pinned-source] [--dma-cache] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
@@ -637,7 +665,9 @@ int main(int argc, char** argv) try {
     Admission options;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--gpu-pack") options.gpuPack = true;
+        if (option == "--pinned-source") options.pinnedSource = true;
+        else if (option == "--dma-cache") options.dmaCache = true;
+        else if (option == "--gpu-pack") options.gpuPack = true;
         else if (option == "--verify-pack") options.verify = true;
         else if (option == "--host-stage") options.hostStage = true;
         else if (option == "--wave-q8") options.waveQ8 = true;
