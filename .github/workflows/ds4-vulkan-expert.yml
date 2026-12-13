@@ -53,7 +53,7 @@ jobs:
                 done
               done
               "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/prepared" software 2 iq-format-hybrid \
-                --gpu-pack --verify-pack --wave-q8 --fuse-q8 --expert "$dir" --admission-runs 2 2>&1 | tee "$dir/prep.log"
+                --gpu-pack --verify-pack --wave-q8 --fuse-q8 --expert "$dir" --admit-experts 1 --admission-runs 2 2>&1 | tee "$dir/prep.log"
               if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/prep.log"; then exit 1; fi
               grep -q '^verified_pack_bytes ' "$dir/prep.log"
               python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/prepared.1"

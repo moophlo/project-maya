@@ -141,6 +141,7 @@ std::vector<U32> mixedCodebooks(const QuartetTables& q) {
 
 struct Admission {
     int runs = 0;
+    U32 admitted = 0;
     bool pinnedSource = false, dmaCache = false;
     bool gpuPack = false, verify = false, hostStage = false, waveQ8 = false, fuseQ8 = false;
 };
@@ -148,6 +149,8 @@ struct Admission {
 void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead, U32 bankCount, const Admission& options) {
     const auto& f = fixtures.front();
     const U32 expertCount = U32(fixtures.size());
+    const U32 admitted = options.admitted ? options.admitted : expertCount;
+    require(admitted <= expertCount, "admitted expert count exceeds routed group");
     const bool grid = expertCount > 1 && !serial;
     require(bankCount == 1 || (!serial && !stageTime), "rotating weights use one group per submission");
     require(!serial || (expertCount > 1 && !gpuTime), "serial control needs multiple experts and host timing");
@@ -480,8 +483,13 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     std::unique_ptr<Buffer> original;
     std::array<vk::UniquePipeline,3> packPipelines;
     vk::CommandBuffer packCommand;
+    if (admitted < expertCount) {
+        for (U32 i = admitted; i < expertCount; ++i)
+            prepareCpu(i, static_cast<uint8_t*>(weights.ptr) + i*residentSize);
+    }
+    std::cout << "admitted_experts " << admitted << " routed_experts " << expertCount << '\n';
     if (options.gpuPack) {
-        original = std::make_unique<Buffer>(*dev, gpu, expertCount * f.weights.size(), options.pinnedSource);
+        original = std::make_unique<Buffer>(*dev, gpu, admitted * f.weights.size(), options.pinnedSource);
         const vk::Buffer handles[] = {*original->buffer, *tables.buffer, *weights.buffer};
         for (U32 i = 0; i < 3; ++i) {
             vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
@@ -504,17 +512,17 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             packCommand.bindPipeline(vk::PipelineBindPoint::eCompute, *packPipelines[role]);
             packCommand.pushConstants(*layout, stage, 0, sizeof(p), &p);
             const U32 threads = width*8;
-            packCommand.dispatch((p.weightGroups/4+threads-1)/threads, expertCount, 1);
+            packCommand.dispatch((p.weightGroups/4+threads-1)/threads, admitted, 1);
         }
         packCommand.pipelineBarrier(compute, compute | vk::PipelineStageFlagBits::eHost, {},
             vk::MemoryBarrier(writeAccess, readAccess | vk::AccessFlagBits::eHostRead), {}, {});
         packCommand.end();
     }
     if (options.dmaCache) {
-        original = std::make_unique<Buffer>(*dev, gpu, expertCount * residentSize, true);
+        original = std::make_unique<Buffer>(*dev, gpu, admitted * residentSize, true);
         packCommand = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
         packCommand.begin(vk::CommandBufferBeginInfo{});
-        packCommand.copyBuffer(*original->buffer, *weights.buffer, vk::BufferCopy(0, 0, expertCount*residentSize));
+        packCommand.copyBuffer(*original->buffer, *weights.buffer, vk::BufferCopy(0, 0, admitted*residentSize));
         packCommand.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, compute, {},
             vk::MemoryBarrier(vk::AccessFlagBits::eTransferWrite, readAccess), {}, {});
         packCommand.end();
@@ -524,7 +532,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto elapsedUs = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b-a).count(); };
     if (options.pinnedSource || options.dmaCache) {
         const auto start = Clock::now();
-        for (U32 i = 0; i < expertCount; ++i) {
+        for (U32 i = 0; i < admitted; ++i) {
             if (options.dmaCache) {
                 prepareCpu(i, static_cast<uint8_t*>(original->ptr) + i*residentSize);
             } else {
@@ -536,7 +544,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     }
     for (int attempt = 0; attempt < std::max(1, options.runs); ++attempt) {
         const auto start = Clock::now();
-        if (!options.pinnedSource && !options.dmaCache) for (U32 i = 0; i < expertCount; ++i) {
+        if (!options.pinnedSource && !options.dmaCache) for (U32 i = 0; i < admitted; ++i) {
             auto* dest = static_cast<uint8_t*>(weights.ptr) + i * residentSize;
             if (original) {
                 std::memcpy(static_cast<uint8_t*>(original->ptr) + i*f.weights.size(),
@@ -655,7 +663,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--pinned-source] [--dma-cache] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--pinned-source] [--dma-cache] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--admit-experts N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
@@ -665,7 +673,12 @@ int main(int argc, char** argv) try {
     Admission options;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--pinned-source") options.pinnedSource = true;
+        if (option == "--admit-experts" && i+1 < argc) {
+            const int count = std::stoi(argv[++i]);
+            require(count >= 1 && count <= 64, "admission count must be in [1,64]");
+            options.admitted = U32(count);
+        }
+        else if (option == "--pinned-source") options.pinnedSource = true;
         else if (option == "--dma-cache") options.dmaCache = true;
         else if (option == "--gpu-pack") options.gpuPack = true;
         else if (option == "--verify-pack") options.verify = true;
