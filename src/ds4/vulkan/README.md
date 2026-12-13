@@ -59,3 +59,11 @@ maya-ds4-hip-expert E19 hip.f32 0000:03:00.0 240 \
 Use `--stage-time` to diagnose the duration between successive dispatch boundaries. These samples include the associated synchronization and timestamp overhead. Use a separate `--gpu-time` run for overall device time and ordinary runs for host latency. `--compute-queue` explicitly requests a compute-only queue family if available.
 
 The `iq-planes-lds8` and `iq-planes-lds32` experiments cache the current format's GGUF codebook in workgroup shared memory for 8 or 32 output rows. `iq-planes-rows32` changes the row count alone and is the matching control for the 32-row kernel.
+
+## Diagnosing the cost of IQ decode
+
+Append `--stream-read --gpu-time` to an `iq-planes` run to read the packed buffers and reduce their contents to a checked XOR. This diagnostic skips the projections. With `--weight-banks 3`, submissions rotate between three separate VRAM allocations containing identical weights, so inputs and outputs remain comparable while the working set triples. Each timed submission still executes just one group. Test one and three banks separately on a card with sufficient free VRAM. `--scoped-barriers` narrows the compute dependencies to the activation buffer.
+
+`iq-planes-shape` specializes the projection dimensions. `iq-planes-vectors` also uses aligned activation loads. `iq-row2`, `iq-row4` and `iq-row8` interleave that many rows across subgroup lanes and preserve the original weight footprint. `iq-planes-direct` uses the full signed IQ lookup table with planar weights. `iq-planes-mask` uses a 39 KiB shared lookup table with separate IQ2 sign masks and signed IQ1 grids.
+
+`iq-quartets` prepares an exact 5,832-byte table shared by all experts. It assigns codes to four signed coefficients at a time during upload and uses packed integer dot products at decode. `iq-quartets-shape` adds shape specialization. Resident matrices grow to 74 bytes per 256 coefficients for IQ1_M and 98 bytes for either IQ2 type. `iq-affine` instead stores three coefficient bitplanes and reconstructs the six possible signed values by integer arithmetic. It uses 106 bytes per block for all three formats. The probe prints source and resident matrix bytes separately. Compare the cost of preparation and residency as well as dispatch latency when considering these variants for a weight cache.

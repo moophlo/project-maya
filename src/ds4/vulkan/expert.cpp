@@ -351,6 +351,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto record = [&](vk::CommandBuffer cmd, U32 first, vk::DescriptorSet set) {
         cmd.begin(vk::CommandBufferBeginInfo{});
         if (gpuTime) {
+            usedQueries = 1;
             cmd.resetQueryPool(*timestamps, 0, queryCapacity);
             cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *timestamps, 0);
         }
