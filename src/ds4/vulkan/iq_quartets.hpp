@@ -78,6 +78,35 @@ inline uint16_t iq_half(const uint8_t* src) {
 inline uint32_t iq_word(const uint8_t* src) {
     return uint32_t(iq_half(src)) | uint32_t(iq_half(src+2)) << 16;
 }
+// Four quartets share a word. Each byte holds four unsigned ternary digits
+// at the same activation lane. Scale and delta fields share one halfword.
+inline void pack_iq1_trits(const uint8_t* src, uint8_t* dst, size_t blocks) {
+    const size_t groups = 8*blocks;
+    for (size_t block = 0; block < blocks; ++block, src += 56) {
+        uint16_t scale = 0;
+        for (unsigned j = 0; j < 4; ++j) scale |= (iq_half(src+48+2*j)>>12) << (4*j);
+        std::memcpy(dst+10*groups+2*block, &scale, 2);
+        for (unsigned g = 0; g < 8; ++g) {
+            uint32_t packed[2]{};
+            unsigned scalePair = iq_half(src+48+2*(g/2)) >> (6*(g%2));
+            uint16_t meta = scalePair & 63;
+            for (unsigned octet = 0; octet < 4; ++octet) {
+                unsigned h = (iq_half(src+32+2*g)>>(4*octet))&15;
+                uint64_t grid = ik2_iq::host::iq1s_grid[src[4*g+octet]+256*(h&7)];
+                meta |= (h>>3) << (6+octet);
+                for (unsigned j = 0; j < 8; ++j) {
+                    unsigned raw = (grid>>(8*j))&255;
+                    unsigned trit = (raw+1)&255;
+                    packed[octet/2] |= trit << (8*(j%4)+2*(2*(octet%2)+j/4));
+                }
+            }
+            const size_t group = block*8+g;
+            std::memcpy(dst+4*group, &packed[0], 4);
+            std::memcpy(dst+4*(groups+group), &packed[1], 4);
+            std::memcpy(dst+8*groups+2*group, &meta, 2);
+        }
+    }
+}
 inline unsigned quartet_block(unsigned type, bool affine) { return affine ? 106 : (type == 29 ? 74 : 98); }
 inline void repack_quartet_matrix(const uint8_t* src, uint8_t* dst, size_t blocks,
                                   unsigned type, const QuartetTables& tables, bool affine) {

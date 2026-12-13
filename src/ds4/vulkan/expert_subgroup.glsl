@@ -36,21 +36,34 @@ void prepareHybrid() {
     uint src = p.matrix + expert * p.weightStride + block * bytes;
     uint dst = p.dst + expert * p.dstStride;
     uint metadata = 0;
+    uint halfMeta[2] = uint[2](0,0);
     for (uint j = 0; j < 4; ++j) {
         uint g = (first & 7) + j;
         uint a, b;
         if (staticFormat == 29) {
             uint low = wordEven(src + 4*g);
             uint high = halfEven(src + 32 + 2*g);
-            uint pairs[4];
+            uint pair = halfEven(src+48+2*(g/2)) >> (6*(g%2));
+            uint meta = pair & 63;
+            uint planes[2] = uint[2](0,0);
             for (uint k = 0; k < 4; ++k) {
                 uint h = (high >> (4*k)) & 15;
                 uint grid = ((low >> (8*k)) & 255) + (h & 7)*256;
-                pairs[k] = (grids[1536+grid] >> ((h>>3)*16)) & 65535;
+                uint ids = grids[1536+grid];
+                if (mixedTable == 3) {
+                    meta |= (h>>3) << (6+k);
+                    for (uint q = 0; q < 2; ++q) {
+                        uint positive = grids[3584+((ids>>(8*q))&255)];
+                        uint trits = (((positive^0x80808080u)-0x79797979u)>>3)&0x03030303u;
+                        planes[k/2] |= trits << (2*(2*(k%2)+q));
+                    }
+                } else {
+                    uint signedPair = (ids >> ((h>>3)*16)) & 65535;
+                    planes[k/2] |= signedPair << ((k%2)*16);
+                }
             }
-            a = pairs[0] | (pairs[1]<<16);
-            b = pairs[2] | (pairs[3]<<16);
-            uint pair = halfEven(src+48+2*(g/2)) >> (6*(g%2));
+            a = planes[0]; b = planes[1];
+            halfMeta[j/2] |= meta << (16*(j%2));
             metadata |= ((pair&7) | (((pair>>3)&7)<<4)) << (8*j);
         } else {
             a = wordEven(src+2+8*g);
@@ -60,10 +73,15 @@ void prepareHybrid() {
         data[dst+count+first+j] = b;
     }
     uint tail = dst+2*count;
-    if (staticFormat == 29) data[tail+first/4] = metadata;
+    if (staticFormat == 29) {
+        if (mixedTable == 3) {
+            data[tail+first/2] = halfMeta[0];
+            data[tail+first/2+1] = halfMeta[1];
+        } else data[tail+first/4] = metadata;
+    }
     if (staticFormat == 17) data[tail+count/16+first/4] = wordEven(src+66+(first&7));
     if ((first & 15) == 0) {
-        uint scaleBase = tail + (staticFormat == 29 ? count/4 : 0);
+        uint scaleBase = tail + (staticFormat == 29 ? (mixedTable == 3 ? count/2 : count/4) : 0);
         data[scaleBase+block/2] = blockScale(src) | (blockScale(src+bytes)<<16);
     }
 }

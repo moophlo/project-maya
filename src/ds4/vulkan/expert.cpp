@@ -169,7 +169,8 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     std::cout << "queue_family " << family << '\n';
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
-    const bool hybrid = variant == "iq-format-hybrid";
+    const bool trits = variant == "iq-format-trits";
+    const bool hybrid = variant == "iq-format-hybrid" || trits;
     const bool direct = variant == "iq-format-raw";
     require(hybrid || !(options.gpuPack || options.hostStage || options.waveQ8 || options.fuseQ8),
             "layout tuning flags require iq-format-hybrid");
@@ -179,7 +180,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
     const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
     const U32 rowTile = variant == "iq-row2" ? 2 : (variant == "iq-row4" ? 4 : (variant == "iq-row8" ? 8 : 1));
-    const U32 mixed = (direct || variant == "iq-format-table") ? 1 : (hybrid ? 2 : 0);
+    const U32 mixed = (direct || variant == "iq-format-table") ? 1 : (trits ? 3 : (hybrid ? 2 : 0));
     const bool compact = mixed || variant == "iq-planes-mask";
     const bool signedPlanes = variant == "iq-planes-direct";
     const bool affine = variant == "iq-affine";
@@ -254,8 +255,8 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         for (size_t role = 0; role < offsets.size(); ++role) {
             offsets[role] = U32(residentSize);
             const U32 type = role == 2 ? f.down_type : f.gate_type;
-            residentSize += blocks * ((quartets || (mixed == 2 && type == 29)) ?
-                                       quartet_block(type, affine) : block_size(type));
+            residentSize += blocks * ((quartets || (mixed >= 2 && type == 29)) ?
+                                       (trits ? 82 : quartet_block(type, affine)) : block_size(type));
         }
     }
     std::cout << "resident_weight_bytes " << expertCount * residentSize << '\n'
@@ -264,12 +265,14 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto prepareCpu = [&](U32 i, uint8_t* dest) {
         const auto& expert = fixtures[i];
         if (planar) {
-            if (quartets || mixed == 2) {
-                const auto planes = mixed == 2 && (f.gate_type != 29 || f.down_type != 29) ?
+            if (quartets || mixed >= 2) {
+                const auto planes = mixed >= 2 && (f.gate_type != 29 || f.down_type != 29) ?
                                     make_iq_planes(expert) : std::vector<uint8_t>{};
                 for (size_t role = 0; role < offsets.size(); ++role) {
                     const U32 type = role == 2 ? f.down_type : f.gate_type;
-                    if (quartets || type == 29)
+                    if (trits && type == 29)
+                        pack_iq1_trits(expert.weights.data()+f.offset[role], dest+offsets[role], blocks);
+                    else if (quartets || type == 29)
                         repack_quartet_matrix(expert.weights.data() + f.offset[role], dest + offsets[role], blocks,
                                               type, *quartet, affine);
                     else
@@ -624,7 +627,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw] [--gpu-pack] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;

@@ -209,6 +209,26 @@ float dotAffine(uint matrix, uint group, uint x) {
                            uintBitsToFloat(data[inputBase()+matrixCols()+x/32]));
 }
 
+float dotTrits(uint matrix, uint group, uint x) {
+    uint count = p.weightGroups, base = matrix/4 + group;
+    uint meta = halfEven(matrix + count*8 + 2*group);
+    uint d = halfEven(matrix + count*10 + 2*(group/8));
+    int sums[2] = int[2](0, 0);
+    for (uint halfGroup = 0; halfGroup < 2; ++halfGroup) {
+        uint codes = weights[base+count*halfGroup];
+        for (uint j = 0; j < 4; ++j) {
+            uint digit = (codes>>(2*j)) & 0x03030303u;
+            uint negative = (meta>>(6+2*halfGroup+j/2))&1;
+            uint bias = 0x79797979u - negative*0x02020202u;
+            uint signedBytes = ((digit*8+bias)^0x80808080u);
+            sums[halfGroup] += dotI8x4(int(signedBytes), int(data[activationIndex(x,4*halfGroup+j)]), 0);
+        }
+    }
+    int total = sums[0]*int(2*(meta&7)+1) + sums[1]*int(2*((meta>>3)&7)+1);
+    return float(total) * ((unpackHalf2x16(d).x * 0.125) *
+                           uintBitsToFloat(data[inputBase()+matrixCols()+x/32]));
+}
+
 float dotQuartets(uint matrix, uint group, uint x) {
     uint count = p.weightGroups;
     uint low0 = weights[matrix/4 + group], low1 = weights[matrix/4 + count + group];
@@ -234,6 +254,7 @@ uint matrixCols() { return p.cols; }
 
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
 #ifdef MAYA_SUBGROUP
+    if (mixedTable == 3 && weightFormat() == 29) return dotTrits(matrix, matrixGroup, x);
     if (affineCodes) return dotAffine(matrix, matrixGroup, x);
     if (quartetCodes || (mixedTable == 2 && weightFormat() == 29)) return dotQuartets(matrix, matrixGroup, x);
 #endif
