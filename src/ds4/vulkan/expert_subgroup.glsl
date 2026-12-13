@@ -8,9 +8,10 @@ layout(set=0, binding=0, std430) readonly buffer WeightVectors { uvec4 weight4[]
 void quantize32(vec4 v, uint dst, uint width, uint block) {
     uint lane = gl_SubgroupInvocationID;
     vec4 a = abs(v);
-    float scale = subgroupMax(max(max(a.x, a.y), max(a.z, a.w))) / 127.0;
+    float scale = q8Scale(subgroupMax(max(max(a.x, a.y), max(a.z, a.w))));
     if (lane < 8) {
-        uvec4 q = scale == 0.0 ? uvec4(0) : uvec4(ivec4(roundEven(v / scale))) & 255u;
+        uvec4 q = uvec4(q8Integer(v.x, scale), q8Integer(v.y, scale),
+                        q8Integer(v.z, scale), q8Integer(v.w, scale)) & 255u;
         data[dst + block * 8 + lane] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
     }
     if (lane == 0) data[dst + width + block] = floatBitsToUint(scale);

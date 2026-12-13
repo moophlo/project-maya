@@ -69,6 +69,66 @@ float swiglu(float gate, float up) {
     return (gate / (1.0 + exp(-gate))) * up;
 }
 
+// Host and HIP round a binary32 quotient to binary32 before rounding it to
+// an integer. A GPU reciprocal multiply can land on the other side of a tie.
+void positiveParts(uint bits, out uint mantissa, out int exponent) {
+    exponent = int(bits >> 23) - 127;
+    mantissa = bits & 0x7fffffu;
+    if (exponent == -127) {
+        int shift = 23 - findMSB(mantissa);
+        mantissa <<= shift;
+        exponent = -126 - shift;
+    } else mantissa |= 0x800000u;
+}
+
+uint roundedQuotient(uint q, uint remainder, uint denominator) {
+    uint twice = 2u * remainder;
+    return q + uint(twice > denominator || (twice == denominator && (q & 1u) != 0));
+}
+
+float q8Scale(float peak) {
+    uint bits = floatBitsToUint(peak);
+    if (bits == 0) return 0.0;
+    uint m;
+    int e;
+    positiveParts(bits, m, e);
+    // 127 lies between 2^6 and 2^7. The shifted numerator fits in 31 bits.
+    int shift = m >= (127u << 17) ? 6 : 7;
+    e -= shift;
+    shift -= max(0, -126-e);
+    uint n = m << max(shift, 0), d = 127u << max(-shift, 0);
+    uint q = n/d;
+    uint sig = roundedQuotient(q, n-q*d, d);
+    return uintBitsToFloat((uint(max(e+126,0)) << 23) + sig);
+}
+
+int q8Integer(float value, float scale) {
+    uint v = floatBitsToUint(value) & 0x7fffffffu, d = floatBitsToUint(scale);
+    if (v == 0 || d == 0) return 0;
+    float approx = abs(value)/scale;
+    // At |q| <= 127 this guard is at least eight binary32 ULPs wide.
+    // Extreme operand exponents also take the exact path.
+    if (d >= 0x0c000000u && d < 0x78000000u && abs(fract(approx)-0.5) > 0.00006103515625)
+        return int(roundEven(approx)) * (value < 0 ? -1 : 1);
+    uint m, den;
+    int e, de;
+    positiveParts(v, m, e);
+    positiveParts(d, den, de);
+    e -= de;
+    if (m < den) { m <<= 1; --e; }
+    if (e < -1) return 0;
+    // Divide the two normalized significands to the 24 bits of binary32.
+    uint rem = m-den, sig = 1;
+    for (int bit = 0; bit < 23; ++bit) {
+        rem <<= 1;
+        sig <<= 1;
+        if (rem >= den) { rem -= den; sig |= 1; }
+    }
+    sig = roundedQuotient(sig, rem, den);
+    float ratio = uintBitsToFloat((uint(e+126) << 23) + sig);
+    return int(roundEven(ratio)) * (value < 0 ? -1 : 1);
+}
+
 uint byteAt(uint i) { return bitfieldExtract(weights[i / 4], int(i % 4) * 8, 8); }
 uint halfAt(uint i) { return byteAt(i) | (byteAt(i + 1) << 8); }
 uint wordAt(uint i) { return halfAt(i) | (halfAt(i + 2) << 16); }
@@ -322,8 +382,8 @@ void main() {
             if (lane < step) values[lane] = max(values[lane], values[lane + step]);
             barrier();
         }
-        float d = values[0] / 127.0;
-        uint q = uint(d == 0.0 ? 0 : int(roundEven(v / d)));
+        float d = q8Scale(values[0]);
+        uint q = uint(q8Integer(v, d));
 #ifdef MAYA_PACKED_DOT
         quantBytes[lane] = q & 255u;
         barrier();

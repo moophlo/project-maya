@@ -514,6 +514,23 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         std::cout << "verified_read_bytes " << size_t(weightWords) * 4 << '\n';
         return;
     }
+    // Outside the timed interval, check the exact shared Q8 input as well
+    // as the projections checked by the external scalar and HIP references.
+    auto* qwords = static_cast<const U32*>(scratch.ptr) + xq;
+    for (U32 block = 0; block < f.dim/32; ++block) {
+        float peak = 0;
+        for (U32 j = 0; j < 32; ++j) peak = std::max(peak, std::abs(f.input[32*block+j]));
+        const float scale = peak/127.f;
+        float actualScale;
+        std::memcpy(&actualScale, qwords+f.dim+block, sizeof(float));
+        require(actualScale == scale, "Q8 input scale mismatch at block " + std::to_string(block));
+        for (U32 j = 0; j < 32; ++j) {
+            U32 i = 32*block+j;
+            U32 expected = U32(scale == 0 ? 0 : int(std::nearbyint(f.input[i]/scale))) & 255u;
+            U32 actual = packedDot ? (qwords[i/4] >> (8*(i%4))) : qwords[i];
+            require((actual&255u) == expected, "Q8 input code mismatch at element " + std::to_string(i));
+        }
+    }
     auto* words = static_cast<float*>(scratch.ptr);
     for (U32 i = 0; i < expertCount; ++i) {
         const auto dest = expert_output(output, i);

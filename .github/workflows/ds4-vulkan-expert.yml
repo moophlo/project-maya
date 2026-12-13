@@ -60,6 +60,21 @@ jobs:
             grep -q '^stage_us down ' "$dir/stages.log"
             python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/stages"
           done
+          # A reciprocal multiply gives -43 for this real input, while the
+          # binary32 division gives the half-even tie -42.5 -> -42.
+          tie="$RUNNER_TEMP/rounding-tie"
+          python3 tools/ds4/vulkan_expert.py synthetic "$tie" --gate IQ1_M --down IQ1_M
+          python3 - "$tie/input.f32" <<'PYTHON'
+          import struct, sys
+          with open(sys.argv[1], 'r+b') as f:
+              f.write(struct.pack('<32f', 0.9885686039924622, -0.3308202028274536,
+                                  0.3308202028274536, *([0.0]*29)))
+          PYTHON
+          "$bin/maya-ds4-expert-reference" "$tie" "$tie/ref"
+          for variant in baseline iq-planes iq-format-table iq-format-hybrid; do
+            "$bin/maya-ds4-vulkan-expert" "$tie" "$tie/out" software 2 "$variant"
+            python3 tools/ds4/vulkan_expert.py compare "$tie/ref" "$tie/out"
+          done
           second="$RUNNER_TEMP/second"
           python3 tools/ds4/vulkan_expert.py synthetic "$second" --gate IQ2_XS --down IQ2_XS --seed 73
           cp "$dir/input.f32" "$second/input.f32"
