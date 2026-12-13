@@ -106,7 +106,37 @@ uint codeWord(uint index, uint word) {
     return grids[2 * index + word];
 }
 
+#ifdef MAYA_SUBGROUP
+layout(constant_id = 10) const bool quartetCodes = false;
+layout(constant_id = 11) const uint fixedCols = 0;
+layout(constant_id = 12) const uint fixedWidth = 0;
+uint matrixCols() { return fixedCols == 0 ? p.cols : fixedCols; }
+
+float dotQuartets(uint matrix, uint group, uint x) {
+    uint count = p.weightGroups;
+    uint low0 = weights[matrix/4 + group], low1 = weights[matrix/4 + count + group];
+    bool iq1 = weightFormat() == 29;
+    uint meta = iq1 ? byteAt(matrix + count*8 + group) : weights[matrix/4 + count*2 + group];
+    uint scales = iq1 ? meta : meta >> 24;
+    uint d = halfEven(matrix + count*(iq1 ? 9 : 12) + 2*(group/8));
+    int sums[2] = int[2](0, 0);
+    for (uint j = 0; j < 8; ++j) {
+        uint id = bitfieldExtract(j < 4 ? low0 : low1, int(j%4)*8, 8);
+        id += iq1 ? 1296u : (((meta >> (3*j)) & 7) << 8);
+        sums[j/4] += dotI8x4(int(grids[id]), int(data[inputBase()+x/4+j]), 0);
+    }
+    int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
+    return float(total) * ((unpackHalf2x16(d).x * 0.125) *
+                           uintBitsToFloat(data[inputBase()+matrixCols()+x/32]));
+}
+#else
+uint matrixCols() { return p.cols; }
+#endif
+
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
+#ifdef MAYA_SUBGROUP
+    if (quartetCodes) return dotQuartets(matrix, matrixGroup, x);
+#endif
     uint scaleBits, scales, aux = 0;
     uint indices = 0, highBits = 0;
     if (planeLayout) {
@@ -206,7 +236,7 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
     int sum = halves[0] * int(2 * (scales & 15) + 1) +
               halves[1] * int(2 * (scales >> 4) + 1);
     float d = unpackHalf2x16(scaleBits).x * 0.125;
-    return float(sum) * (d * uintBitsToFloat(data[inputBase() + p.cols + x / 32]));
+    return float(sum) * (d * uintBitsToFloat(data[inputBase() + matrixCols() + x / 32]));
 }
 
 #ifdef MAYA_SUBGROUP

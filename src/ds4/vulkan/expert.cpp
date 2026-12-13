@@ -1,4 +1,5 @@
 #include "iq_planes.hpp"
+#include "iq_quartets.hpp"
 #include "ik2_iq_tables.h"
 #include <vulkan/vulkan.hpp>
 #include <cstring>
@@ -113,7 +114,9 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool fuseQuant = variant == "subgroup-q8";
     const bool localTable = variant == "iq-planes-lds8" || variant == "iq-planes-lds32";
     const bool tile32 = variant == "iq-planes-rows32" || variant == "iq-planes-lds32";
-    const bool planar = localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
+    const bool quartets = variant == "iq-quartets" || variant == "iq-quartets-shape";
+    const bool fixedShape = variant == "iq-planes-shape" || variant == "iq-quartets-shape";
+    const bool planar = quartets || fixedShape || localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
     const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
     const bool wordLoads = planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
     const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut" || variant == "subgroup8-words-lut";
@@ -169,26 +172,48 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto dev = gpu.createDeviceUnique(deviceInfo);
     auto queue = dev->getQueue(family, 0);
 
-    Buffer weights(*dev, gpu, expertCount * f.weights.size());
+    auto offsets = f.offset;
+    const size_t blocks = size_t(f.dim) * f.ff / 256;
+    size_t residentSize = f.weights.size();
+    std::unique_ptr<QuartetTables> quartet;
+    if (quartets) {
+        quartet = std::make_unique<QuartetTables>();
+        residentSize = 0;
+        for (size_t role = 0; role < offsets.size(); ++role) {
+            offsets[role] = U32(residentSize);
+            residentSize += blocks * quartet_block(role == 2 ? f.down_type : f.gate_type);
+        }
+    }
+    std::cout << "resident_weight_bytes " << expertCount * residentSize << '\n'
+              << "source_weight_bytes " << expertCount * f.weights.size() << '\n';
+    Buffer weights(*dev, gpu, expertCount * residentSize);
     for (U32 i = 0; i < expertCount; ++i) {
         const auto& expert = fixtures[i];
-        auto* dest = static_cast<uint8_t*>(weights.ptr) + i * f.weights.size();
+        auto* dest = static_cast<uint8_t*>(weights.ptr) + i * residentSize;
         if (planar) {
             const auto start = std::chrono::steady_clock::now();
-            const auto planes = make_iq_planes(expert);
+            if (quartets) {
+                for (size_t role = 0; role < offsets.size(); ++role)
+                    repack_quartet_matrix(expert.weights.data() + f.offset[role], dest + offsets[role], blocks,
+                                          role == 2 ? f.down_type : f.gate_type, *quartet);
+            } else {
+                const auto planes = make_iq_planes(expert);
+                std::memcpy(dest, planes.data(), planes.size());
+            }
             const auto elapsed = std::chrono::steady_clock::now() - start;
             std::cout << "repack_us " << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
-            std::memcpy(dest, planes.data(), planes.size());
         } else {
             std::memcpy(dest, expert.weights.data(), expert.weights.size());
         }
     }
     using namespace ik2_iq::host;
     const auto expanded = lookup ? signedCodebooks() : std::vector<uint64_t>{};
-    const size_t tableBytes = lookup ? expanded.size() * sizeof(uint64_t) :
+    const size_t tableBytes = quartets ? sizeof(quartet->gpu) : lookup ? expanded.size() * sizeof(uint64_t) :
                                      sizeof(iq2xxs_grid) + sizeof(iq2xs_grid) + sizeof(iq1s_grid);
     Buffer tables(*dev, gpu, tableBytes);
-    if (lookup) {
+    if (quartets) {
+        std::memcpy(tables.ptr, quartet->gpu.data(), tableBytes);
+    } else if (lookup) {
         std::memcpy(tables.ptr, expanded.data(), tableBytes);
     } else {
         auto* dest = static_cast<uint8_t*>(tables.ptr);
@@ -201,7 +226,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const U32 x = 0, xq = f.dim, gate = xq + f.dim + f.dim / 32, up = gate + f.ff;
     const U32 hidden = up + f.ff, hq = hidden + f.ff, out = hq + f.ff + f.ff / 32;
     const U32 scratchStride = out + f.dim;
-    const U32 weightWords = U32(expertCount * f.weights.size() / sizeof(U32));
+    const U32 weightWords = U32(expertCount * residentSize / sizeof(U32));
     const U32 wordsPerWorkgroup = width * 8 * 16;
     const U32 readGroups = (weightWords + wordsPerWorkgroup - 1) / wordsPerWorkgroup;
     const U32 scratchWords = std::max(expertCount * scratchStride, streamRead ? readGroups * 8 : 0u);
@@ -225,13 +250,14 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             require(tableWords * sizeof(U32) + 1024 <= props.limits.maxComputeSharedMemorySize,
                     "insufficient shared memory for the IQ table");
         }
-        const std::array<U32, 10> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
-                                          U32(planar), split ? 2u : 1u, U32(grid), tableWords};
+        const std::array<U32, 13> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads),
+                                          U32(planar), split ? 2u : 1u, U32(grid), tableWords, U32(quartets),
+                                          fixedShape ? (operation == 1 ? f.ff : f.dim) : 0u, fixedShape ? width : 0u};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); }
+        if (subgroup) { map(2); map(3); map(6); map(7); map(8); map(9); map(10); map(11); map(12); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -282,7 +308,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             cmd.pipelineBarrier(srcStage, dstStage, {}, vk::MemoryBarrier(srcAccess, dstAccess), {}, {});
         };
         auto dispatch = [&](const char* name, vk::Pipeline kernel, U32 groups, Params p, bool sharedInput = false, bool sharedOutput = false) {
-            p.weightStride = U32(f.weights.size());
+            p.weightStride = U32(residentSize);
             p.srcStride = sharedInput ? 0u : scratchStride;
             p.dstStride = sharedOutput ? 0u : scratchStride;
             p.src += first * p.srcStride;
@@ -316,14 +342,14 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             dispatch("input_q8", *quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0}, true, true);
             if (fused) {
                 dispatch("gate_up", *gateUp, f.ff / gateRows,
-                         {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff}, true);
+                         {f.dim, f.gate_type, offsets[0], xq, hidden, offsets[1], f.limit, hq, f.ff}, true);
             } else {
-                dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
-                dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
+                dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, offsets[0], xq, gate, 0, 0});
+                dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, offsets[1], xq, up, 0, 0});
                 dispatch("activation", *activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
             }
             if (!fuseQuant) dispatch("hidden_q8", *quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
-            dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
+            dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, offsets[2], hq, out, 0, 0});
         }
         barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
         if (gpuTime) {
@@ -404,7 +430,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;

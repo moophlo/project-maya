@@ -44,7 +44,7 @@ jobs:
               dir="$RUNNER_TEMP/$gate-$down"
               python3 tools/ds4/vulkan_expert.py synthetic "$dir" --gate "$gate" --down "$down"
               "$bin/maya-ds4-expert-reference" "$dir" "$dir/ref"
-              for variant in baseline specialized fused packed packed-lut subgroup subgroup8 subgroup8-lut subgroup8-words subgroup8-words-lut subgroup-q8 iq-planes iq-words-split2 iq-planes-split2 iq-planes-rows32 iq-planes-lds8 iq-planes-lds32; do
+              for variant in baseline specialized fused packed packed-lut subgroup subgroup8 subgroup8-lut subgroup8-words subgroup8-words-lut subgroup-q8 iq-planes iq-words-split2 iq-planes-split2 iq-planes-rows32 iq-planes-lds8 iq-planes-lds32 iq-planes-shape iq-quartets iq-quartets-shape; do
                 for clock in "" "--gpu-time"; do
                   "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/result" software 2 "$variant" ${clock:+$clock} 2>&1 | tee "$dir/validation.log"
                   if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/validation.log"; then exit 1; fi
@@ -63,7 +63,7 @@ jobs:
           python3 tools/ds4/vulkan_expert.py synthetic "$second" --gate IQ2_XS --down IQ2_XS --seed 73
           cp "$dir/input.f32" "$second/input.f32"
           "$bin/maya-ds4-expert-reference" "$second" "$second/ref"
-          for variant in subgroup8-words iq-planes iq-planes-lds32; do
+          for variant in subgroup8-words iq-planes iq-planes-lds32 iq-quartets-shape; do
             for control in "" "--serial-experts"; do
               "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/group" software 2 "$variant" --expert "$second" ${control:+$control} 2>&1 | tee "$dir/group.log"
               if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/group.log"; then exit 1; fi

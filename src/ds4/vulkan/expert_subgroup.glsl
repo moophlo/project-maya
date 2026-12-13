@@ -45,11 +45,11 @@ void main() {
     uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
     for (uint slot = gl_SubgroupID; slot < rowsPerGroup; slot += gl_NumSubgroups) {
         uint row = group * rowsPerGroup + slot;
-        uint base = row * (p.cols / 256) * bytes;
+        uint base = row * (matrixCols() / 256) * bytes;
         precise float gate = 0.0, up = 0.0;
-        for (uint work = lane; work < (p.cols / 32) * laneParts; work += gl_SubgroupSize) {
+        for (uint work = lane; work < (matrixCols() / 32) * laneParts; work += (fixedWidth != 0 ? fixedWidth : gl_SubgroupSize)) {
             uint g = work / laneParts, part = work % laneParts;
-            uint matrixGroup = row * (p.cols / 32) + g;
+            uint matrixGroup = row * (matrixCols() / 32) + g;
             uint offset = base + (g / 8) * bytes;
             gate += dot32(gateBase() + offset, g % 8, g * 32, gateBase(), matrixGroup, part);
             if (operation != 1) up += dot32(upBase() + offset, g % 8, g * 32, upBase(), matrixGroup, part);
