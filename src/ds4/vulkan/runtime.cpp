@@ -30,7 +30,7 @@ struct Push {
     Params user{};
     U32 picks=0;
     uint64_t plan=0,input=0,result=0;
-    U32 index=0;
+    U32 index=0,totalRows=0,roleRows=8;
 };
 static_assert(offsetof(Push,plan)==56 && offsetof(Push,index)==80);
 struct Key {
@@ -94,7 +94,7 @@ struct Engine {
         std::memcpy(tables->ptr,book.data(),book.size()*4);
         info=std::make_unique<Buffer>(*dev,gpu,8+256*3*sizeof(Region));
         std::memset(info->ptr,0,8+256*3*sizeof(Region));
-        scratch=std::make_unique<Buffer>(*dev,gpu,maxRows*groupSlots*stride*4);
+        scratch=std::make_unique<Buffer>(*dev,gpu,(maxRows*groupSlots*stride+12+5*maxRows*groupSlots)*4,false,vk::BufferUsageFlagBits::eIndirectBuffer);
         std::array<vk::DescriptorSetLayoutBinding,3> bindings;
         for(U32 i=0;i<3;++i)bindings[i]=vk::DescriptorSetLayoutBinding(i,storage,1,stage);
         desc=dev->createDescriptorSetLayoutUnique({{},bindings});
@@ -171,7 +171,7 @@ struct Engine {
         Push p{};p.plan=address(k.plan);p.input=address(k.x);p.result=address(k.out);
         std::array<const void*,3> regionKey{k.arenas[0],k.arenas[1],k.arenas[2]};
         auto idx=regionSets.emplace(regionKey,regionSets.size());
-        require(idx.first->second<256,"too many routed arenas");p.index=idx.first->second*3;
+        require(idx.first->second<256,"too many routed arenas");p.index=idx.first->second*3;p.totalRows=k.rows;
         auto* list=reinterpret_cast<Region*>(static_cast<char*>(info->ptr)+8)+p.index;
         for(int i=0;i<3;++i)if(k.arenas[i]){
             auto& a=track(k.arenas[i]);
@@ -191,11 +191,15 @@ struct Engine {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*layout,0,set,{});
         auto run=[&](U32 op,U32 type,U32 cols,U32 nx,U32 ny){
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute,kernel(op,type,cols));
-            cmd.pushConstants(*layout,stage,0,sizeof(p),&p);cmd.dispatch(nx,ny,1);
+            cmd.pushConstants(*layout,stage,0,sizeof(p),&p);
+            if(op==0 && p.user.hiddenWidth==0)cmd.dispatch(nx,ny,1);
+            else {auto i=op==3?0u:(op==0?3u:6u);cmd.dispatchIndirect(*scratch->buffer,(maxRows*groupSlots*stride+i)*4);}
         };
         auto barrier=[&](){cmd.pipelineBarrier(compute,compute,{},vk::MemoryBarrier(writeAccess,readAccess|writeAccess),{},{});};
-        p.picks=1;p.user={dim,0,0,0,xq,0,0};p.user.dstStride=stride;
-        run(0,0,dim,dim/32,k.rows);barrier();
+        p.picks=k.k;p.user={dim,0,0,0,xq,0,0};p.user.dstStride=stride;
+        run(0,0,dim,dim/32,k.rows);
+        cmd.pipelineBarrier(compute,compute|vk::PipelineStageFlagBits::eDrawIndirect,{},
+                            vk::MemoryBarrier(writeAccess,readAccess|vk::AccessFlagBits::eIndirectCommandRead),{},{});
         p.picks=k.k;p.user={dim,U32(k.tg),U32(k.off[0]),xq,hidden,U32(k.off[1]),k.limit};
         p.user.srcStride=groupSlots*stride;p.user.dstStride=stride;
         run(3,k.tg,dim,ff/8,k.rows*k.k);barrier();

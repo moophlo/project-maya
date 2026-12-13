@@ -63,7 +63,7 @@ layout(push_constant) uniform Params {
     uint picks;
     Addresses plan;
     Words inputX, result;
-    uint regionIndex;
+    uint regionIndex, totalRows, roleRows;
 #endif
 } p;
 #ifdef MAYA_SUBGROUP
@@ -71,16 +71,24 @@ layout(constant_id = 8) const bool routedGrid = false;
 #else
 const bool routedGrid = false;
 #endif
+#ifdef MAYA_DIRECT
+// At most 16 rows and 8 selected experts per row, behind the activation workspace.
+// Each projection job holds two original lanes and a translated device address.
+// Hidden quantization uses the flat list of active lanes that follows the jobs.
+const uint routeMeta = 16*8*(5120+5120/32+2304+2304+2304/32);
+uint routeSlot, partnerSlot;
+uint mapSlot(){return routeMeta + 12 + gl_WorkGroupID.y*4;}
+#endif
 uint expertIndex() {
 #ifdef MAYA_DIRECT
-    return (gl_WorkGroupID.y / p.picks)*8 + gl_WorkGroupID.y % p.picks;
+    return operation==0 && p.hiddenWidth==0 ? gl_WorkGroupID.y*8 : routeSlot;
 #else
     return routedGrid ? gl_WorkGroupID.y : 0;
 #endif
 }
 uint inputBase() {
 #ifdef MAYA_DIRECT
-    if (operation == 3) return p.src + (gl_WorkGroupID.y / p.picks) * p.srcStride;
+    if (operation == 3) return p.src + (expertIndex()/8) * p.srcStride;
 #endif
     return p.src + expertIndex() * p.srcStride;
 }
@@ -92,8 +100,13 @@ layout(constant_id = 19) const bool indirectWeights = false;
 const bool indirectWeights = false;
 #endif
 uint weightSlot() { return indirectWeights ? data[expertIndex()] : expertIndex(); }
+#ifdef MAYA_DIRECT
+uint gateBase() { return p.matrix; }
+uint upBase() { return p.up; }
+#else
 uint gateBase() { return p.matrix + weightSlot() * p.weightStride; }
 uint upBase() { return p.up + weightSlot() * p.weightStride; }
+#endif
 shared float values[32];
 shared float upValues[32];
 uint weightFormat() { return staticFormat != 0 ? staticFormat : p.format; }

@@ -92,23 +92,43 @@ void main() {
     uint group = gl_WorkGroupID.x;
     uint lane = gl_SubgroupInvocationID;
     #ifdef MAYA_DIRECT
-    if (operation != 0 || p.hiddenWidth != 0) {
-        uint64_t h = p.plan.address[expertIndex()];
-        if (h == 0) return; // A CPU expert contributes through Maya's existing combine.
-        if (operation != 0) {
-            uint64_t a = 0;
-            for (int i=0; i<3; ++i) {
-                Mapping m = regions[p.regionIndex+i];
-                if (h >= m.hip && h - m.hip < m.size) { a = m.vk + (h - m.hip); break; }
+    if(operation==0 && p.hiddenWidth==0 && group==0 && gl_WorkGroupID.y==0 && gl_LocalInvocationIndex==0){
+        uint numActive=0,jobs=0,invalid=0;
+        for(uint row=0; row<p.totalRows; ++row) for(uint pick=0; pick<p.picks; ++pick){
+            uint slot=row*8+pick;
+            uint64_t h=p.plan.address[slot];
+            if(h==0)continue;
+            uint64_t a=0;
+            for(int i=0;i<3;++i){
+                Mapping m=regions[p.regionIndex+i];
+                if(h>=m.hip && h-m.hip<m.size){a=m.vk+h-m.hip;break;}
             }
-            if (group==0 && gl_LocalInvocationIndex==0 && operation==3) {
-                atomicAdd(picks,1);
-                if (a==0) atomicAdd(unmapped,1);
+            if(a==0){++invalid;continue;}
+            uint pbase=routeMeta+12;
+            data[pbase+4*128+numActive++]=slot;
+            uint j=0;
+            for(;j<jobs;++j){
+                uint pos=pbase+4*j;
+                if(data[pos+1]==0xffffffffu && data[pos+2]==uint(a) && data[pos+3]==uint(a>>32)){
+                    data[pos+1]=slot;break;
+                }
             }
-            if (a==0) return;
-            currentExpert = Words(a);
+            if(j==jobs){
+                uint pos=pbase+4*jobs++;
+                data[pos]=slot;data[pos+1]=0xffffffffu;data[pos+2]=uint(a);data[pos+3]=uint(a>>32);
+            }
         }
+        atomicAdd(picks,numActive);
+        if(invalid!=0)atomicAdd(unmapped,invalid);
+        data[routeMeta]=2304/p.roleRows; data[routeMeta+1]=jobs;data[routeMeta+2]=1;
+        data[routeMeta+3]=72; data[routeMeta+4]=numActive;data[routeMeta+5]=1;
+        data[routeMeta+6]=5120/p.roleRows;data[routeMeta+7]=jobs;data[routeMeta+8]=1;
     }
+    if(operation!=0){
+        uint i=mapSlot();
+        routeSlot=data[i];partnerSlot=data[i+1];
+        currentExpert=Words((uint64_t(data[i+3])<<32)|data[i+2]);
+    } else if (p.hiddenWidth!=0) routeSlot=data[routeMeta+12+4*128+gl_WorkGroupID.y];
 #else
     if (operation == 6) { prepareHybrid(); return; }
     if (operation == 5) {
@@ -164,15 +184,39 @@ void main() {
         uint row = group * rowsPerGroup + slot;
         uint base = row * (matrixCols() / 256) * bytes;
         precise float gate = 0.0, up = 0.0;
+#ifdef MAYA_DIRECT
+        precise float gate2 = 0.0, up2 = 0.0;
+        uint firstSlot=routeSlot;
+#endif
         for (uint work = lane; work < (matrixCols() / 32) * laneParts; work += (fixedWidth != 0 ? fixedWidth : gl_SubgroupSize)) {
             uint g = work / laneParts, part = work % laneParts;
             uint matrixGroup = row * (matrixCols() / 32) + g;
             uint offset = base + (g / 8) * bytes;
             gate += dot32(gateBase() + offset, g % 8, g * 32, gateBase(), matrixGroup, part);
             if (operation != 1) up += dot32(upBase() + offset, g % 8, g * 32, upBase(), matrixGroup, part);
+#ifdef MAYA_DIRECT
+            if(partnerSlot!=0xffffffffu){
+                routeSlot=partnerSlot;
+                gate2 += dot32(gateBase()+offset,g%8,g*32,gateBase(),matrixGroup,part);
+                if(operation!=1)up2 += dot32(upBase()+offset,g%8,g*32,upBase(),matrixGroup,part);
+                routeSlot=firstSlot;
+            }
+#endif
         }
         float result = subgroupAdd(gate);
         if (operation != 1) result = swiglu(result, subgroupAdd(up));
+#ifdef MAYA_DIRECT
+        if(partnerSlot!=0xffffffffu){
+            float result2=subgroupAdd(gate2);
+            if(operation!=1)result2=swiglu(result2,subgroupAdd(up2));
+            if(lane==0){
+                routeSlot=partnerSlot;
+                if(operation==1)p.result.word[routeSlot*5120+row]=floatBitsToUint(result2);
+                else data[outputBase()+row]=floatBitsToUint(result2);
+                routeSlot=firstSlot;
+            }
+        }
+#endif
         if (lane == 0) {
 #ifdef MAYA_DIRECT
             if (operation==1) p.result.word[expertIndex()*5120 + row] = floatBitsToUint(result);

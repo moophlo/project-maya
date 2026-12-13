@@ -31,10 +31,10 @@ struct Buffer {
     vk::UniqueBuffer buffer;
     vk::Device device;
     void* ptr;
-    Buffer(vk::Device dev, vk::PhysicalDevice gpu, size_t size, bool hostCache = false) : device(dev) {
+    Buffer(vk::Device dev, vk::PhysicalDevice gpu, size_t size, bool hostCache = false, vk::BufferUsageFlags usage = {}) : device(dev) {
         require(size <= gpu.getProperties().limits.maxStorageBufferRange, "descriptor range too large");
         buffer = dev.createBufferUnique({{}, size, vk::BufferUsageFlagBits::eStorageBuffer |
-                                           vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst});
+                                           vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | usage});
         const auto req = dev.getBufferMemoryRequirements(*buffer);
         const auto mem = gpu.getMemoryProperties();
         const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
