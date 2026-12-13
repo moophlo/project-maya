@@ -114,6 +114,7 @@ layout(constant_id = 10) const bool quartetCodes = false;
 layout(constant_id = 11) const uint fixedCols = 0;
 layout(constant_id = 12) const uint fixedWidth = 0;
 layout(constant_id = 13) const bool affineCodes = false;
+layout(constant_id = 17) const uint mixedTable = 0;
 layout(constant_id = 16) const bool compactSigns = false;
 layout(constant_id = 15) const uint rowTile = 1;
 layout(constant_id = 14) const bool vectorActivations = false;
@@ -153,7 +154,7 @@ float dotQuartets(uint matrix, uint group, uint x) {
     int sums[2] = int[2](0, 0);
     for (uint j = 0; j < 8; ++j) {
         uint id = bitfieldExtract(j < 4 ? low0 : low1, int(j%4)*8, 8);
-        id += iq1 ? 1296u : (((meta >> (3*j)) & 7) << 8);
+        id += iq1 ? (mixedTable == 2 ? 3584u : 1296u) : (((meta >> (3*j)) & 7) << 8);
         sums[j/4] += dotI8x4(int(grids[id]), int(data[inputBase()+x/4+j]), 0);
     }
     int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
@@ -162,13 +163,14 @@ float dotQuartets(uint matrix, uint group, uint x) {
 }
 #else
 const bool compactSigns = false;
+const uint mixedTable = 0;
 uint matrixCols() { return p.cols; }
 #endif
 
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
 #ifdef MAYA_SUBGROUP
     if (affineCodes) return dotAffine(matrix, matrixGroup, x);
-    if (quartetCodes) return dotQuartets(matrix, matrixGroup, x);
+    if (quartetCodes || (mixedTable == 2 && weightFormat() == 29)) return dotQuartets(matrix, matrixGroup, x);
 #endif
     uint scaleBits, scales, aux = 0;
     uint indices = 0, highBits = 0;
@@ -264,9 +266,13 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
             if (compactSigns) {
                 if (weightFormat() == 29) {
                     uint entry = 768 + 2*(index-768) + uint(delta < 0);
-                    codes = grids[2*entry+word];
+                    if (mixedTable == 1) {
+                        uint pair = grids[1536+index-768] >> (delta < 0 ? 16 : 0);
+                        codes = grids[3584+((pair>>(8*word))&255)];
+                    } else codes = grids[2*entry+word];
                 } else {
-                    uint mask = grids[2*(768+4096+(signs&127))+word];
+                    uint firstMask = mixedTable == 0 ? 9728 : 3746;
+                    uint mask = grids[firstMask+2*(signs&127)+word];
                     codes = (codeWord(index,word)^mask) + (mask&0x01010101u);
                 }
             } else if (lookupSigns) {
