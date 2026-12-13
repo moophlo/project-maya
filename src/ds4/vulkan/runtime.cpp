@@ -7,6 +7,12 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#if defined(__i386__) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace maya::ds4::routed_vk {
 namespace {
@@ -45,7 +51,13 @@ struct Timeline {
     vk::UniqueSemaphore sem;
     hipExternalSemaphore_t hip=nullptr;
     uint64_t value=0;
-    ~Timeline(){if(hip)(void)hipDestroyExternalSemaphore(hip);}
+    uint64_t *ready=nullptr,*done=nullptr;
+    void enableSignals() {
+        hipCheck(hipExtMallocWithFlags((void**)&ready,8,hipMallocSignalMemory));
+        hipCheck(hipExtMallocWithFlags((void**)&done,8,hipMallocSignalMemory));
+        __atomic_store_n(ready,0,__ATOMIC_RELEASE);__atomic_store_n(done,0,__ATOMIC_RELEASE);
+    }
+    ~Timeline(){if(ready)(void)hipFree(ready);if(done)(void)hipFree(done);if(hip)(void)hipDestroyExternalSemaphore(hip);}
 };
 struct Engine {
     vk::UniqueInstance instance;
@@ -67,6 +79,42 @@ struct Engine {
     std::map<Key,Record> records;
     std::map<hipStream_t,Timeline> timelines;
     std::mutex queueMutex;
+    struct Work { Timeline* signal; Record* record; uint64_t value; };
+    std::mutex workMutex;
+    std::condition_variable wake;
+    std::deque<Work> pending;
+    std::thread worker;
+    bool stopping=false;
+    void work() {
+        for(;;) {
+            Work job;
+            {
+                std::unique_lock<std::mutex> lock(workMutex);
+                wake.wait(lock,[&]{return stopping || !pending.empty();});
+                if(pending.empty())return;
+                job=pending.front();pending.pop_front();
+            }
+            unsigned spin=0;
+            while(__atomic_load_n(job.signal->ready,__ATOMIC_ACQUIRE)<job.value) {
+                #if defined(__i386__) || defined(__x86_64__)
+                _mm_pause();
+                #endif
+                if(++spin==2048){std::this_thread::yield();spin=0;}
+            }
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                dev->resetFences(*fence);queue.submit(vk::SubmitInfo({}, {},job.record->cmd),*fence);
+                if(dev->waitForFences(*fence,true,UINT64_MAX)!=vk::Result::eSuccess)std::abort();
+            }
+            __atomic_store_n(job.signal->done,job.value,__ATOMIC_RELEASE);
+        }
+    }
+    ~Engine(){
+        if(worker.joinable()){
+            {std::lock_guard<std::mutex> lock(workMutex);stopping=true;}
+            wake.notify_one();worker.join();
+        }
+    }
     uint64_t calls=0,rows=0;
     explicit Engine(const std::string& bus){
         vk::ApplicationInfo app("maya-routed-direct",1,"maya",1,VK_API_VERSION_1_2);
@@ -226,7 +274,25 @@ struct Engine {
                 if(hipImportExternalSemaphore(&t.hip,&h)==hipSuccess)fd.value=-1;
                 else (void)hipGetLastError();
             }
-            std::fprintf(stderr,"routed-vulkan synchronization=%s\n",t.hip?"external-timeline":"stream-callback");
+            // Use one signal producer stream. Other HIP streams can still submit through
+            // the normal callback without blocking the worker behind another stream.
+            const char *requestWorker=std::getenv("MAYA_VK_SIGNAL_WORKER");
+            if(!t.hip && requestWorker && std::strcmp(requestWorker,"1")==0 && !worker.joinable()){
+                t.enableSignals();
+                worker=std::thread([this]{work();});
+            }
+            std::fprintf(stderr,"routed-vulkan synchronization=%s\n",t.hip?"external-timeline":t.ready?"stream-signals":"stream-callback");
+        }
+        if(t.ready){
+            const auto v=++t.value;
+            hipCheck(hipStreamWriteValue64(stream,t.ready,v,0));
+            {
+                std::lock_guard<std::mutex> lock(workMutex);
+                pending.push_back({&t,&rec,v});
+            }
+            wake.notify_one();
+            hipCheck(hipStreamWaitValue64(stream,t.done,v,hipStreamWaitValueGte,UINT64_MAX));
+            return;
         }
         if(!t.hip){
             hipCheck(hipLaunchHostFunc(stream,[](void* arg){
