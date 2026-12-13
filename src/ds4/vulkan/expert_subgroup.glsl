@@ -163,7 +163,7 @@ void main() {
 
     prepareGrid();
     uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
-#ifdef MAYA_ROWS
+#if defined(MAYA_ROWS) && !defined(MAYA_DIRECT)
     if (rowTile > 1) {
         uint row = group * rowsPerGroup + gl_SubgroupID * rowTile + lane % rowTile;
         uint groupsPerRow = matrixCols()/32;
@@ -193,15 +193,16 @@ void main() {
             uint g = work / laneParts, part = work % laneParts;
             uint matrixGroup = row * (matrixCols() / 32) + g;
             uint offset = base + (g / 8) * bytes;
+#ifdef MAYA_DIRECT
+            vec2 gdot=dotPair(gateBase()+offset,g%8,g*32,gateBase(),matrixGroup,part);
+            gate+=gdot.x; gate2+=gdot.y;
+            if(operation!=1){
+                vec2 udot=dotPair(upBase()+offset,g%8,g*32,upBase(),matrixGroup,part);
+                up+=udot.x; up2+=udot.y;
+            }
+#else
             gate += dot32(gateBase() + offset, g % 8, g * 32, gateBase(), matrixGroup, part);
             if (operation != 1) up += dot32(upBase() + offset, g % 8, g * 32, upBase(), matrixGroup, part);
-#ifdef MAYA_DIRECT
-            if(partnerSlot!=0xffffffffu){
-                routeSlot=partnerSlot;
-                gate2 += dot32(gateBase()+offset,g%8,g*32,gateBase(),matrixGroup,part);
-                if(operation!=1)up2 += dot32(upBase()+offset,g%8,g*32,upBase(),matrixGroup,part);
-                routeSlot=firstSlot;
-            }
 #endif
         }
         float result = subgroupAdd(gate);

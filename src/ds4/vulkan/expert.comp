@@ -302,11 +302,19 @@ const uint mixedTable = 0;
 uint matrixCols() { return p.cols; }
 #endif
 
+#ifdef MAYA_DIRECT
+// Decode each quartet once and apply the same signed coefficients to both activation rows.
+vec2 dotPair(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
+    bool paired = partnerSlot != 0xffffffffu;
+    uint partnerBase = p.src + (operation==3 ? partnerSlot/8 : partnerSlot)*p.srcStride;
+    ivec2 partnerHalves = ivec2(0);
+#else
 float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint part) {
 #ifdef MAYA_SUBGROUP
     if (mixedTable == 3 && weightFormat() == 29) return dotTrits(matrix, matrixGroup, x);
     if (affineCodes) return dotAffine(matrix, matrixGroup, x);
     if (quartetCodes || (mixedTable == 2 && weightFormat() == 29)) return dotQuartets(matrix, matrixGroup, x);
+#endif
 #endif
     uint scaleBits, scales, aux = 0;
     uint indices = 0, highBits = 0;
@@ -425,6 +433,12 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
             if (waveQ8) activation = data[activationIndex(x,octet*2+word)];
             if (vectorActivations) activation = octet < 2 ? q0[octet*2+word] : q1[(octet-2)*2+word];
 #endif
+#ifdef MAYA_DIRECT
+            if (paired) {
+                uint offset = waveQ8 ? (octet*2+word)*(matrixCols()/32)+x/32 : x/4+octet*2+word;
+                partnerHalves[octet/2] += dotI8x4(int(codes), int(data[partnerBase+offset]),0);
+            }
+#endif
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);
         }
 #else
@@ -440,7 +454,17 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
     int sum = halves[0] * int(2 * (scales & 15) + 1) +
               halves[1] * int(2 * (scales >> 4) + 1);
     float d = unpackHalf2x16(scaleBits).x * 0.125;
-    return float(sum) * (d * uintBitsToFloat(data[inputBase() + matrixCols() + x / 32]));
+    float first = float(sum) * (d * uintBitsToFloat(data[inputBase() + matrixCols() + x / 32]));
+#ifdef MAYA_DIRECT
+    float second = 0.0;
+    if (paired) {
+        int partnerSum = partnerHalves.x*int(2*(scales&15)+1) + partnerHalves.y*int(2*(scales>>4)+1);
+        second = float(partnerSum)*(d*uintBitsToFloat(data[partnerBase+matrixCols()+x/32]));
+    }
+    return vec2(first,second);
+#else
+    return first;
+#endif
 }
 
 #ifdef MAYA_SUBGROUP
