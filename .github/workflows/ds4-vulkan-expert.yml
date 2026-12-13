@@ -53,6 +53,12 @@ jobs:
               done
             done
           done
+          for variant in baseline subgroup8-words; do
+            "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/stages" software 2 "$variant" --stage-time 2>&1 | tee "$dir/stages.log"
+            if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/stages.log"; then exit 1; fi
+            grep -q '^stage_us down ' "$dir/stages.log"
+            python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/stages"
+          done
       - name: Package native Linux probes and shader
         run: |
           tar -czf "$RUNNER_TEMP/expert-probes.tgz" -C build/src/ds4/vulkan \
