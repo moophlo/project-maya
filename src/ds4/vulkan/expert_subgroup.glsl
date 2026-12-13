@@ -3,7 +3,9 @@
 layout(constant_id = 3) const uint rowsPerGroup = 1;
 shared float hiddenTile[32];
 // Same storage binding, with aligned vector loads for the bandwidth diagnostic.
+#ifndef MAYA_DIRECT
 layout(set=0, binding=0, std430) readonly buffer WeightVectors { uvec4 weight4[]; };
+#endif
 
 void quantize32(vec4 v, uint dst, uint width, uint block) {
     uint lane = gl_SubgroupInvocationID;
@@ -89,6 +91,25 @@ void prepareHybrid() {
 void main() {
     uint group = gl_WorkGroupID.x;
     uint lane = gl_SubgroupInvocationID;
+    #ifdef MAYA_DIRECT
+    if (operation != 0 || p.hiddenWidth != 0) {
+        uint64_t h = p.plan.address[expertIndex()];
+        if (h == 0) return; // A CPU expert contributes through Maya's existing combine.
+        if (operation != 0) {
+            uint64_t a = 0;
+            for (int i=0; i<3; ++i) {
+                Mapping m = regions[p.regionIndex+i];
+                if (h >= m.hip && h - m.hip < m.size) { a = m.vk + (h - m.hip); break; }
+            }
+            if (group==0 && gl_LocalInvocationIndex==0 && operation==3) {
+                atomicAdd(picks,1);
+                if (a==0) atomicAdd(unmapped,1);
+            }
+            if (a==0) return;
+            currentExpert = Words(a);
+        }
+    }
+#else
     if (operation == 6) { prepareHybrid(); return; }
     if (operation == 5) {
         uint vectors = p.cols / 4;
@@ -102,10 +123,17 @@ void main() {
         if (lane == 0) data[group * gl_NumSubgroups + gl_SubgroupID] = digest;
         return;
     }
+#endif
     if (operation == 0) {
         vec4 v = vec4(0);
         if (lane < 8) {
             uint j = inputBase() + group * 32 + lane * 4;
+            #ifdef MAYA_DIRECT
+            if (p.hiddenWidth == 0) {
+                j = gl_WorkGroupID.y * p.cols + group * 32 + lane * 4;
+                v = uintBitsToFloat(uvec4(p.inputX.word[j],p.inputX.word[j+1],p.inputX.word[j+2],p.inputX.word[j+3]));
+            } else
+#endif
             v = uintBitsToFloat(uvec4(data[j], data[j+1], data[j+2], data[j+3]));
         }
         quantize32(v, outputBase(), p.cols, group);
@@ -146,6 +174,10 @@ void main() {
         float result = subgroupAdd(gate);
         if (operation != 1) result = swiglu(result, subgroupAdd(up));
         if (lane == 0) {
+#ifdef MAYA_DIRECT
+            if (operation==1) p.result.word[expertIndex()*5120 + row] = floatBitsToUint(result);
+            else
+#endif
             data[outputBase() + row] = floatBitsToUint(result);
             if (operation == 4) hiddenTile[slot] = result;
         }

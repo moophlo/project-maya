@@ -22,7 +22,7 @@ int main(int argc,char** argv) try {
     ptr[1]=ptr[10]=reinterpret_cast<unsigned long long>(blob+f.weights.size());
     check(hipMemcpy(plan,ptr,sizeof(ptr),hipMemcpyHostToDevice)); check(hipMemcpy(ids,order,sizeof(order),hipMemcpyHostToDevice));
     size_t off[]={f.offset[0],f.offset[1],f.offset[2]};
-    require(maya::ds4::routed_vk::project(0,ids,plan,x,f.dim,part,rows,3,f.dim,f.ff,f.gate_type,f.down_type,off,f.limit,nullptr),"unsupported");
+    require(maya::ds4::routed_vk::project(0,{blob,nullptr,nullptr},plan,x,f.dim,part,rows,3,f.dim,f.ff,f.gate_type,f.down_type,off,f.limit,nullptr),"unsupported");
     for(int j:{0,1,9,10}){
         std::vector<float> result(f.dim);check(hipMemcpy(result.data(),part+j*f.dim,f.dim*4,hipMemcpyDeviceToHost));
         save(std::string(argv[3])+"."+std::to_string(j),result.data(),f.dim);

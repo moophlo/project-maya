@@ -14,11 +14,12 @@ RUN --mount=type=cache,id=maya-routed-build-v1,target=/work/build \
       -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm -DMAYA_GGML_DIR=/work/llama \
       -DMAYA_BUILD_ID="$SRC_REV" && cmake --build /work/build --target maya-ds4 routed-vulkan-check -j4 && \
-    mkdir /build-products && cp /work/build/maya-ds4 /work/build/routed-vulkan-check /work/build/routed-expert.spv /build-products/
+    mkdir /build-products && cp /work/build/maya-ds4 /work/build/routed-vulkan-check /work/build/libmaya-routed-vulkan.so /work/build/routed-expert.spv /build-products/
 FROM ${BASE}
 USER root
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build-products/maya-ds4 /opt/maya/bin/maya-ds4
 COPY --from=builder /build-products/routed-vulkan-check /opt/maya/bin/routed-vulkan-check
+COPY --from=builder /build-products/libmaya-routed-vulkan.so /opt/maya/lib/libmaya-routed-vulkan.so
 COPY --from=builder /build-products/routed-expert.spv /opt/maya/routed-expert.spv
-RUN cd /opt/maya && sha256sum bin/* runtime/*.py > SHA256SUMS && /opt/maya/bin/maya-ds4 --version
+RUN cd /opt/maya && sha256sum bin/* lib/libmaya-routed-vulkan.so routed-expert.spv runtime/*.py > SHA256SUMS && /opt/maya/bin/maya-ds4 --version

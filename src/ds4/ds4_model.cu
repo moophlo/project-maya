@@ -24715,7 +24715,7 @@ struct Model::Impl {
                 const bool mx = lay.fmt == gg::kFmtMXFP4;
                 bool projected = false;
 #ifdef MAYA_ROUTED_VULKAN
-                if (mx && lc < 0 && nm == 1 && !l.mtp) projected = gg::vk_token(ma, d.x, l.il, d.ridx, s);
+                if (mx && lc < 0 && nm == 1 && !l.mtp) projected = gg::vk_token(ma, d.x, l.il, {l.vram_base, l.xbase, nullptr}, s);
 #endif
                 if (!projected) {
                     if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
@@ -24808,7 +24808,10 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, nm == 1 && !l.mtp ? l.il : -1, d.ridx) : x3::win_experts(wa, s))) {
+                const bool direct_stream = lc >= 0 && ln_dev[(size_t) l.dev].direct;
+                const void* staging = lc >= 0 ? ln_dev[(size_t) l.dev].vram : nullptr;
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, nm == 1 && !l.mtp && !direct_stream ? l.il : -1,
+                                                                     {l.vram_base, l.xbase, staging}) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
                 }

@@ -11,6 +11,7 @@
 // Every product is an F32 sum of exactly dequantised weights times F32 activations, and a window's entry gets the bits
 // the token path gives it (the same kernel, the same order).
 #pragma once
+#include "vulkan/runtime.hpp"
 
 #include "maya/kernels/exl3.hpp"
 
@@ -96,9 +97,9 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// roles' types in lay.gg_type, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s, bool projected = false);
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, int layer = -1, const int* ids = nullptr);
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int layer = -1, routed_vk::Arenas arenas = {});
 #ifdef MAYA_ROUTED_VULKAN
-bool vk_token(const x3::MoeArgs& a, const float* x, int layer, const int* ids, cudaStream_t s);
+bool vk_token(const x3::MoeArgs& a, const float* x, int layer, routed_vk::Arenas arenas, cudaStream_t s);
 #endif
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)

@@ -2170,10 +2170,10 @@ static bool vk_enabled() {
     static const bool on = [] { auto v = std::getenv("MAYA_DS4_ROUTED_VULKAN"); return v && std::strcmp(v,"1")==0; }();
     return on;
 }
-bool vk_token(const x3::MoeArgs& a, const float* x, int layer, const int* ids, cudaStream_t s) {
+bool vk_token(const x3::MoeArgs& a, const float* x, int layer, routed_vk::Arenas arenas, cudaStream_t s) {
     if (!vk_enabled() || a.mix.n || a.lay.gg_type[0]!=a.lay.gg_type[1]) return false;
     auto* sc = scratch(s);
-    return sc && routed_vk::project(layer,ids,a.plan_ptr,x,a.n_embd,sc->part,1,a.k,a.n_embd,a.n_ff,
+    return sc && routed_vk::project(layer,arenas,a.plan_ptr,x,a.n_embd,sc->part,1,a.k,a.n_embd,a.n_ff,
                                     a.lay.gg_type[0],a.lay.gg_type[2],a.lay.trellis,a.limit,s);
 }
 #endif
@@ -2221,15 +2221,15 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, int layer, const int* ids) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int layer, routed_vk::Arenas arenas) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
         return false;
     }
 #ifdef MAYA_ROUTED_VULKAN
-    const bool projected = vk_enabled() && layer>=0 && ids && !a.mix.n && a.lay.gg_type[0]==a.lay.gg_type[1] &&
-        routed_vk::project(layer,ids,a.plan_ptr,a.x,a.x_stride,a.part,a.T,a.k,a.n_embd,a.n_ff,
+    const bool projected = vk_enabled() && layer>=0 && !a.mix.n && a.lay.gg_type[0]==a.lay.gg_type[1] &&
+        routed_vk::project(layer,arenas,a.plan_ptr,a.x,a.x_stride,a.part,a.T,a.k,a.n_embd,a.n_ff,
                            a.lay.gg_type[0],a.lay.gg_type[2],a.lay.trellis,a.limit,s);
 #else
     constexpr bool projected = false;

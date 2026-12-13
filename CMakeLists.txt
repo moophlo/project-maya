@@ -1229,17 +1229,19 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       set(vk_dir ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4/vulkan)
       set(vk_spv ${CMAKE_CURRENT_BINARY_DIR}/routed-expert.spv)
       add_custom_command(OUTPUT ${vk_spv}
-        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 -DMAYA_PACKED_DOT=1 -DMAYA_SUBGROUP=1 ${vk_dir}/expert.comp -o ${vk_spv}
-        COMMAND ${ROUTED_SPIRV_VAL} --target-env vulkan1.1 ${vk_spv}
+        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.2 -DMAYA_DIRECT=1 -DMAYA_PACKED_DOT=1 -DMAYA_SUBGROUP=1 ${vk_dir}/expert.comp -o ${vk_spv}
+        COMMAND ${ROUTED_SPIRV_VAL} --target-env vulkan1.2 ${vk_spv}
         DEPENDS ${vk_dir}/expert.comp ${vk_dir}/expert_subgroup.glsl VERBATIM)
-      target_sources(maya-ds4 PRIVATE ${vk_dir}/runtime.cpp ${vk_spv})
-      target_include_directories(maya-ds4 PRIVATE src/ik2)
-      target_compile_definitions(maya-ds4 PRIVATE MAYA_ROUTED_VULKAN=1 MAYA_ROUTED_SPV="/opt/maya/routed-expert.spv")
-      target_link_libraries(maya-ds4 PRIVATE Vulkan::Vulkan hip::host)
-      add_executable(routed-vulkan-check ${vk_dir}/runtime_check.cpp ${vk_dir}/runtime.cpp)
-      target_include_directories(routed-vulkan-check PRIVATE src/ik2 third_party/ggml)
-      target_compile_definitions(routed-vulkan-check PRIVATE MAYA_ROUTED_SPV="/opt/maya/routed-expert.spv")
-      target_link_libraries(routed-vulkan-check PRIVATE Vulkan::Vulkan hip::host)
+      find_library(ROUTED_HSA hsa-runtime64 REQUIRED)
+      add_library(maya-routed-vulkan SHARED ${vk_dir}/runtime.cpp ${vk_spv})
+      target_include_directories(maya-routed-vulkan PRIVATE src/ik2 third_party/ggml)
+      target_compile_definitions(maya-routed-vulkan PRIVATE MAYA_ROUTED_SPV="/opt/maya/routed-expert.spv")
+      target_link_libraries(maya-routed-vulkan PRIVATE Vulkan::Vulkan hip::host ${ROUTED_HSA})
+      target_compile_definitions(maya-ds4 PRIVATE MAYA_ROUTED_VULKAN=1)
+      target_link_libraries(maya-ds4 PRIVATE maya-routed-vulkan)
+      add_executable(routed-vulkan-check ${vk_dir}/runtime_check.cpp)
+      target_link_libraries(routed-vulkan-check PRIVATE maya-routed-vulkan hip::host)
+      set_property(TARGET maya-ds4 routed-vulkan-check APPEND PROPERTY BUILD_RPATH "/opt/maya/lib")
     endif()
     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:

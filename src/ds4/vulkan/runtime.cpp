@@ -1,9 +1,8 @@
 #include "runtime.hpp"
 #include "common.hpp"
 #include <hip/hip_runtime_api.h>
-#include <array>
-#include <cstdio>
-#include <cstdlib>
+#include <hsa/hsa_ext_amd.h>
+#include <unistd.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -12,182 +11,262 @@
 namespace maya::ds4::routed_vk {
 namespace {
 using namespace expert_vk;
-constexpr U32 maxPicks = 8, maxRows = 16, slots = 16, dim = 5120, ff = 2304;
-constexpr U32 blocks = dim*ff/256, groups = blocks*8, slotBytes = blocks*74*3;
-constexpr U32 input = maxPicks, xq = input+dim, hidden = xq+dim+dim/32,
-              hq = hidden+ff, down = hq+ff+ff/32, stride = down+dim;
-constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
-void hipCheck(hipError_t e) { if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e)); }
-auto& mutex() { static std::mutex m; return m; }
-struct Slot { int layer=-1, id=-1; U32 gate=0, down=0; uint64_t stamp=0; };
+constexpr U32 dim=5120, ff=2304, groupSlots=8, maxRows=16;
+constexpr U32 xq=0, hidden=dim+dim/32, hq=hidden+ff, stride=hq+ff+ff/32;
+constexpr auto stage=vk::ShaderStageFlagBits::eCompute;
+constexpr auto dma=vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+void hipCheck(hipError_t e){if(e!=hipSuccess)throw std::runtime_error(hipGetErrorString(e));}
+struct FD {
+    int value=-1;
+    ~FD(){if(value>=0)close(value);}
+};
+struct Imported {
+    vk::UniqueDeviceMemory memory;
+    vk::UniqueBuffer buffer;
+    uint64_t base=0,bytes=0,address=0;
+};
+struct Region {uint64_t hip, size, vk;};
+struct Push {
+    Params user{};
+    U32 picks=0;
+    uint64_t plan=0,input=0,result=0;
+    U32 index=0;
+};
+static_assert(offsetof(Push,plan)==56 && offsetof(Push,index)==80);
+struct Key {
+    int layer,rows,k,tg,td; size_t off[3]; float limit;
+    const void *plan,*x,*out,*arenas[3];
+    auto fields() const { return std::tie(layer,rows,k,tg,td,off[0],off[1],off[2],limit,plan,x,out,arenas[0],arenas[1],arenas[2]); }
+    bool operator<(const Key& k) const {return fields()<k.fields();}
+};
+struct Engine;
+struct Record {Engine* engine; vk::CommandBuffer cmd;};
+struct Timeline {
+    vk::UniqueSemaphore sem;
+    hipExternalSemaphore_t hip=nullptr;
+    uint64_t value=0;
+    ~Timeline(){if(hip)(void)hipDestroyExternalSemaphore(hip);}
+};
 struct Engine {
     vk::UniqueInstance instance;
     vk::PhysicalDevice gpu;
     vk::UniqueDevice dev;
+    U32 family=0;
     vk::Queue queue;
-    std::unique_ptr<Buffer> original, resident, tables, scratch;
     vk::UniqueDescriptorSetLayout desc;
     vk::UniquePipelineLayout layout;
     vk::UniqueDescriptorPool pool;
-    std::vector<vk::DescriptorSet> sets;
+    vk::DescriptorSet set;
     vk::UniqueShaderModule shader;
     vk::UniqueCommandPool commandPool;
-    vk::CommandBuffer cmd;
     vk::UniqueFence fence;
+    std::unique_ptr<Buffer> info,tables,scratch;
+    std::map<uint64_t,Imported> imports;
+    std::map<std::array<const void*,3>,U32> regionSets;
     std::map<std::tuple<U32,U32,U32>,vk::UniquePipeline> kernels;
-    std::array<Slot,slots> cache{};
-    uint64_t tick=0,calls=0,tokenRows=0,picks=0,misses=0;
-    explicit Engine(const std::string& bus) {
-        vk::ApplicationInfo app("maya-ds4-routed",1,"maya",1,VK_API_VERSION_1_1);
+    std::map<Key,Record> records;
+    std::map<hipStream_t,Timeline> timelines;
+    std::mutex queueMutex;
+    uint64_t calls=0,rows=0;
+    explicit Engine(const std::string& bus){
+        vk::ApplicationInfo app("maya-routed-direct",1,"maya",1,VK_API_VERSION_1_2);
         instance=vk::createInstanceUnique({{},&app});
-        for (auto g: instance->enumeratePhysicalDevices()) if (pci_address(g)==bus) gpu=g;
+        for(auto g:instance->enumeratePhysicalDevices())if(pci_address(g)==bus)gpu=g;
         require(bool(gpu),"same PCI device unavailable in Vulkan");
         auto families=gpu.getQueueFamilyProperties();
-        U32 family=0;
-        while (family<families.size() && !(families[family].queueFlags & vk::QueueFlagBits::eCompute)) ++family;
+        while(family<families.size() && !(families[family].queueFlags & vk::QueueFlagBits::eCompute))++family;
         require(family<families.size(),"missing compute queue");
         float priority=1;
-        vk::DeviceQueueCreateInfo qinfo({},family,1,&priority);
-        vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dot;
-        vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT size;
-        dot.shaderIntegerDotProduct=true; size.subgroupSizeControl=true; size.computeFullSubgroups=true; dot.pNext=&size;
-        const char* extensions[]={VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME,VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
-        vk::DeviceCreateInfo info({},1,&qinfo,0,nullptr,2,extensions); info.pNext=&dot;
-        dev=gpu.createDeviceUnique(info); queue=dev->getQueue(family,0);
-        original=std::make_unique<Buffer>(*dev,gpu,maxPicks*slotBytes,true);
-        resident=std::make_unique<Buffer>(*dev,gpu,slots*slotBytes);
+        vk::DeviceQueueCreateInfo qi({},family,1,&priority);
+        vk::PhysicalDeviceFeatures enabled{}; enabled.shaderInt64=true;
+        vk::PhysicalDeviceBufferDeviceAddressFeatures addr(true);
+        vk::PhysicalDeviceTimelineSemaphoreFeatures time(true);
+        vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dot(true);
+        vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT size(true,true);
+        addr.pNext=&time;time.pNext=&dot;dot.pNext=&size;
+        const char* ext[]={VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME,
+            VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
+        vk::DeviceCreateInfo cfg({},1,&qi,0,nullptr,5,ext,&enabled);cfg.pNext=&addr;
+        dev=gpu.createDeviceUnique(cfg);queue=dev->getQueue(family,0);
         auto book=mixedCodebooks(*std::make_unique<QuartetTables>());
         tables=std::make_unique<Buffer>(*dev,gpu,book.size()*4);
         std::memcpy(tables->ptr,book.data(),book.size()*4);
-        scratch=std::make_unique<Buffer>(*dev,gpu,maxPicks*stride*4);
+        info=std::make_unique<Buffer>(*dev,gpu,8+256*3*sizeof(Region));
+        std::memset(info->ptr,0,8+256*3*sizeof(Region));
+        scratch=std::make_unique<Buffer>(*dev,gpu,maxRows*groupSlots*stride*4);
         std::array<vk::DescriptorSetLayoutBinding,3> bindings;
-        for (U32 i=0;i<3;++i) bindings[i]=vk::DescriptorSetLayoutBinding(i,storage,1,stage);
+        for(U32 i=0;i<3;++i)bindings[i]=vk::DescriptorSetLayoutBinding(i,storage,1,stage);
         desc=dev->createDescriptorSetLayoutUnique({{},bindings});
-        vk::PushConstantRange range(stage,0,sizeof(Params));
+        vk::PushConstantRange range(stage,0,sizeof(Push));
         layout=dev->createPipelineLayoutUnique({{},*desc,range});
-        vk::DescriptorPoolSize ps(storage,6); pool=dev->createDescriptorPoolUnique({{},2,ps});
-        std::array<vk::DescriptorSetLayout,2> layouts{*desc,*desc}; sets=dev->allocateDescriptorSets({*pool,layouts});
-        for (U32 set=0;set<2;++set) {
-            const vk::Buffer handles[]={set?*original->buffer:*resident->buffer,*tables->buffer,set?*resident->buffer:*scratch->buffer};
-            for (U32 i=0;i<3;++i) {
-                vk::DescriptorBufferInfo b(handles[i],0,VK_WHOLE_SIZE);
-                dev->updateDescriptorSets(vk::WriteDescriptorSet(sets[set],i,0,1,storage,nullptr,&b),{});
-            }
+        vk::DescriptorPoolSize ps(storage,3);
+        pool=dev->createDescriptorPoolUnique({{},1,ps});set=dev->allocateDescriptorSets({*pool,*desc}).front();
+        std::array<vk::Buffer,3> bufs={*info->buffer,*tables->buffer,*scratch->buffer};
+        for(U32 i=0;i<3;++i){
+            vk::DescriptorBufferInfo b(bufs[i],0,VK_WHOLE_SIZE);
+            dev->updateDescriptorSets(vk::WriteDescriptorSet(set,i,0,1,storage,nullptr,&b),{});
         }
-        const fs::path spv=MAYA_ROUTED_SPV;
-        auto code=load<U32>(spv,fs::file_size(spv)/4);
+        const fs::path spv=MAYA_ROUTED_SPV;auto code=load<U32>(spv,fs::file_size(spv)/4);
         shader=dev->createShaderModuleUnique({{},code.size()*4,code.data()});
-        commandPool=dev->createCommandPoolUnique({vk::CommandPoolCreateFlagBits::eResetCommandBuffer,family});
-        cmd=dev->allocateCommandBuffers({*commandPool,vk::CommandBufferLevel::ePrimary,1}).front();
-        fence=dev->createFenceUnique({});
-        std::fprintf(stderr,"routed-vulkan device=%s slots=%u resident_MiB=%.1f\n",bus.c_str(),slots,slots*slotBytes/1048576.);
+        commandPool=dev->createCommandPoolUnique({{},family}); fence=dev->createFenceUnique({});
+        std::fprintf(stderr,"routed-vulkan device=%s dma_buf=1 weight_staging_bytes=0\n",bus.c_str());
     }
-    vk::Pipeline kernel(U32 op,U32 fmt,U32 cols) {
-        auto key=std::make_tuple(op,fmt,cols);
-        auto it=kernels.find(key); if(it!=kernels.end()) return *it->second;
+    Imported& allocation(const void* ptr){
+        const auto value=reinterpret_cast<uint64_t>(ptr);
+        auto it=imports.upper_bound(value);
+        if(it!=imports.begin()){
+            auto& prev=std::prev(it)->second;
+            if(value-prev.base<prev.bytes)return prev;
+        }
+        hipDeviceptr_t base{};size_t bytes{};
+        hipCheck(hipMemGetAddressRange(&base,&bytes,(hipDeviceptr_t)ptr));
+        FD fd;uint64_t offset{};
+        auto st=hsa_amd_portable_export_dmabuf((void*)base,bytes,&fd.value,&offset);
+        require(st==HSA_STATUS_SUCCESS,"HSA could not export expert or activation allocation");
+        const auto len=lseek(fd.value,0,SEEK_END);
+        require(len>0 && offset+bytes<=uint64_t(len),"invalid dma-buf extent");
+        Imported b; b.base=(uint64_t)base;b.bytes=bytes;
+        vk::ExternalMemoryBufferCreateInfo external(dma);
+        vk::BufferCreateInfo bc({},len,vk::BufferUsageFlagBits::eStorageBuffer|vk::BufferUsageFlagBits::eShaderDeviceAddress);bc.pNext=&external;
+        b.buffer=dev->createBufferUnique(bc);
+        auto req=dev->getBufferMemoryRequirements(*b.buffer);
+        auto getFd=(PFN_vkGetMemoryFdPropertiesKHR)dev->getProcAddr("vkGetMemoryFdPropertiesKHR");
+        VkMemoryFdPropertiesKHR props{};props.sType=VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        require(getFd && getFd(*dev,VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,fd.value,&props)==VK_SUCCESS,"DMA-BUF memory type");
+        U32 types=props.memoryTypeBits & req.memoryTypeBits;
+        require(types && req.size<=uint64_t(len),"incompatible dma-buf");
+        vk::MemoryAllocateFlagsInfo flags(vk::MemoryAllocateFlagBits::eDeviceAddress);
+        vk::ImportMemoryFdInfoKHR imp(dma,fd.value);imp.pNext=&flags;
+        vk::MemoryAllocateInfo ai(len,__builtin_ctz(types));ai.pNext=&imp;
+        b.memory=dev->allocateMemoryUnique(ai);fd.value=-1;
+        dev->bindBufferMemory(*b.buffer,*b.memory,0);
+        b.address=dev->getBufferAddress({*b.buffer})+offset;
+        return imports.emplace(b.base,std::move(b)).first->second;
+    }
+    vk::Pipeline kernel(U32 op,U32 fmt,U32 cols){
+        auto key=std::make_tuple(op,fmt,cols);auto it=kernels.find(key);
+        if(it!=kernels.end())return *it->second;
         const bool projection=op==1 || op==3;
         const std::array<U32,20> data={op,fmt,op==0?32u:256u,projection?8u:1u,
-            0,1,1,1,1,(projection && fmt==29)?162u:1u,0,cols,32,0,0,1,1,2,1,1};
+            0,1,0,1,1,1,0,cols,32,0,0,1,1,1,1,0};
         std::array<vk::SpecializationMapEntry,20> map;
-        for(U32 i=0;i<map.size();++i) map[i]=vk::SpecializationMapEntry(i,i*4,4);
+        for(U32 i=0;i<map.size();++i)map[i]=vk::SpecializationMapEntry(i,i*4,4);
         vk::SpecializationInfo spec(map.size(),map.data(),sizeof(data),data.data());
         vk::PipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup(32);
         vk::PipelineShaderStageCreateInfo ss(vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroupsEXT,stage,*shader,"main",&spec);
         ss.pNext=&subgroup;
-        auto p=dev->createComputePipelineUnique({},{{},ss,*layout}).value;
-        return *kernels.emplace(key,std::move(p)).first->second;
+        auto pipe=dev->createComputePipelineUnique({},{{},ss,*layout}).value;
+        return *kernels.emplace(key,std::move(pipe)).first->second;
     }
-    void dispatch(U32 op,U32 fmt,U32 cols,Params p,U32 nx,U32 ny) {
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute,kernel(op,fmt,cols));
-        cmd.pushConstants(*layout,stage,0,sizeof(p),&p); cmd.dispatch(nx,ny,1);
+    Record& record(const Key& k){
+        auto it=records.find(k);if(it!=records.end())return it->second;
+        std::vector<vk::Buffer> bufs;
+        auto track=[&](const void* ptr)->Imported& {
+            auto& a=allocation(ptr);
+            if(std::find(bufs.begin(),bufs.end(),*a.buffer)==bufs.end())bufs.push_back(*a.buffer);
+            return a;
+        };
+        auto address=[&](const void* ptr){auto& a=track(ptr);return a.address+(uint64_t(ptr)-a.base);};
+        Push p{};p.plan=address(k.plan);p.input=address(k.x);p.result=address(k.out);
+        std::array<const void*,3> regionKey{k.arenas[0],k.arenas[1],k.arenas[2]};
+        auto idx=regionSets.emplace(regionKey,regionSets.size());
+        require(idx.first->second<256,"too many routed arenas");p.index=idx.first->second*3;
+        auto* list=reinterpret_cast<Region*>(static_cast<char*>(info->ptr)+8)+p.index;
+        for(int i=0;i<3;++i)if(k.arenas[i]){
+            auto& a=track(k.arenas[i]);
+            if(idx.second)list[i]={a.base,a.bytes,a.address};
+        }
+        auto cmd=dev->allocateCommandBuffers({*commandPool,vk::CommandBufferLevel::ePrimary,1}).front();
+        cmd.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eSimultaneousUse));
+        auto ownership=[&](bool take){
+            std::vector<vk::BufferMemoryBarrier> barriers;
+            for(auto b:bufs) barriers.emplace_back(take?vk::AccessFlags{}:readAccess|writeAccess,
+                take?readAccess|writeAccess:vk::AccessFlags{},take?VK_QUEUE_FAMILY_EXTERNAL:family,
+                take?family:VK_QUEUE_FAMILY_EXTERNAL,b,0,VK_WHOLE_SIZE);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,vk::PipelineStageFlagBits::eAllCommands,
+                                {},vk::MemoryBarrier(writeAccess,readAccess|writeAccess),barriers,{});
+        };
+        ownership(true);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*layout,0,set,{});
+        auto run=[&](U32 op,U32 type,U32 cols,U32 nx,U32 ny){
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute,kernel(op,type,cols));
+            cmd.pushConstants(*layout,stage,0,sizeof(p),&p);cmd.dispatch(nx,ny,1);
+        };
+        auto barrier=[&](){cmd.pipelineBarrier(compute,compute,{},vk::MemoryBarrier(writeAccess,readAccess|writeAccess),{},{});};
+        p.picks=1;p.user={dim,0,0,0,xq,0,0};p.user.dstStride=stride;
+        run(0,0,dim,dim/32,k.rows);barrier();
+        p.picks=k.k;p.user={dim,U32(k.tg),U32(k.off[0]),xq,hidden,U32(k.off[1]),k.limit};
+        p.user.srcStride=groupSlots*stride;p.user.dstStride=stride;
+        run(3,k.tg,dim,ff/8,k.rows*k.k);barrier();
+        p.user={ff,0,0,hidden,hq,0,0};p.user.hiddenWidth=ff;p.user.srcStride=stride;p.user.dstStride=stride;
+        run(0,0,ff,ff/32,k.rows*k.k);barrier();
+        p.user={ff,U32(k.td),U32(k.off[2]),hq,0,0,0};p.user.srcStride=stride;
+        run(1,k.td,ff,dim/8,k.rows*k.k);ownership(false);
+        cmd.end();
+        return records.emplace(k,Record{this,cmd}).first->second;
     }
-    void barrier() { cmd.pipelineBarrier(compute,compute,{},vk::MemoryBarrier(writeAccess,readAccess|writeAccess),{},{}); }
-    void row(int layer,const int* ids,const unsigned long long* ptrs,const float* x,float* out,U32 k,
-             U32 tg,U32 td,const size_t off[3],float limit,hipStream_t stream) {
-        const U32 raw[]={0,blocks*block_size(tg),blocks*block_size(tg)*2};
-        const U32 packed[]={0,blocks*(tg==29?74:block_size(tg)),blocks*(tg==29?74:block_size(tg))*2};
-        U32 active=0, missing=0;
-        std::array<U32,maxPicks> compact{}, index{}, fill{};
-        ++tick;
-        // Reserve every hit first so an incoming expert cannot evict this token's operands.
-        for(U32 i=0;i<k;++i) if(ptrs[i]) {
-            U32 j=0; for(;j<slots;++j) if(cache[j].layer==layer && cache[j].id==ids[i] && cache[j].gate==tg && cache[j].down==td) break;
-            compact[active]=i; index[active++]=j; if(j<slots) cache[j].stamp=tick;
-        }
-        if(!active) return;
-        auto* host=static_cast<U32*>(scratch->ptr);
-        hipCheck(hipMemcpyAsync(host+input,x,dim*4,hipMemcpyDeviceToHost,stream));
-        for(U32 a=0;a<active;++a) {
-            if(index[a]==slots) {
-                const U32 j=U32(std::min_element(cache.begin(),cache.end(),[](auto& l,auto& r){return l.stamp<r.stamp;})-cache.begin());
-                require(cache[j].stamp!=tick,"exhausted routed slots");
-                const U32 i=compact[a]; index[a]=j; cache[j]={layer,ids[i],tg,td,tick};
-                fill[missing++]=a;
-                auto* dst=static_cast<uint8_t*>(original->ptr)+a*slotBytes;
-                for(U32 role=0;role<3;++role) {
-                    const auto* src=reinterpret_cast<const uint8_t*>(ptrs[i])+off[role];
-                    hipCheck(hipMemcpyAsync(dst+raw[role],src,blocks*block_size(role==2?td:tg),hipMemcpyDeviceToHost,stream));
-                }
+    void submit(hipStream_t stream,Record& rec){
+        auto [it,first]=timelines.try_emplace(stream);
+        Timeline& t=it->second;
+        if(first){
+            vk::ExportSemaphoreCreateInfo exp(vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd);
+            vk::SemaphoreTypeCreateInfo type(vk::SemaphoreType::eTimeline,0);type.pNext=&exp;
+            vk::SemaphoreCreateInfo ci;ci.pNext=&type;t.sem=dev->createSemaphoreUnique(ci);
+            auto getFd=(PFN_vkGetSemaphoreFdKHR)dev->getProcAddr("vkGetSemaphoreFdKHR");
+            VkSemaphoreGetFdInfoKHR fi{};fi.sType=VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+            fi.semaphore=*t.sem;fi.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            FD fd;
+            if(getFd && getFd(*dev,&fi,&fd.value)==VK_SUCCESS){
+                hipExternalSemaphoreHandleDesc h{};h.type=hipExternalSemaphoreHandleTypeTimelineSemaphoreFd;h.handle.fd=fd.value;
+                if(hipImportExternalSemaphore(&t.hip,&h)==hipSuccess)fd.value=-1;
+                else (void)hipGetLastError();
             }
-            host[a]=index[a];
+            std::fprintf(stderr,"routed-vulkan synchronization=%s\n",t.hip?"external-timeline":"stream-callback");
         }
-        hipCheck(hipStreamSynchronize(stream));
-        cmd.reset(); cmd.begin(vk::CommandBufferBeginInfo{});
-        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eHost,compute,{},vk::MemoryBarrier(vk::AccessFlagBits::eHostWrite,readAccess),{},{});
-        if(missing) {
-            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*layout,0,sets[1],{});
-            for(U32 m=0;m<missing;++m) for(U32 role=0;role<3;++role) {
-                const U32 a=fill[m], fmt=role==2?td:tg;
-                Params p{}; p.matrix=a*slotBytes+raw[role]; p.dst=(index[a]*slotBytes+packed[role])/4; p.weightGroups=groups;
-                dispatch(6,fmt,dim,p,(groups/4+255)/256,1);
-            }
-            barrier();
+        if(!t.hip){
+            hipCheck(hipLaunchHostFunc(stream,[](void* arg){
+                auto& r=*static_cast<Record*>(arg);auto& e=*r.engine;
+                std::lock_guard<std::mutex> lock(e.queueMutex);
+                e.dev->resetFences(*e.fence);e.queue.submit(vk::SubmitInfo({}, {}, r.cmd),*e.fence);
+                if(e.dev->waitForFences(*e.fence,true,UINT64_MAX)!=vk::Result::eSuccess)std::abort();
+            },&rec));
+            return;
         }
-        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*layout,0,sets[0],{});
-        Params q{dim,0,0,input,xq,0,0};
-        dispatch(0,0,dim,q,dim/32,1); barrier();
-        Params gu{dim,tg,packed[0],xq,hidden,packed[1],limit};
-        gu.weightGroups=groups; gu.weightStride=slotBytes; gu.dstStride=stride;
-        dispatch(3,tg,dim,gu,ff/8,active); barrier();
-        Params h{ff,0,0,hidden,hq,0,0}; h.srcStride=stride; h.dstStride=stride;
-        dispatch(0,0,ff,h,ff/32,active); barrier();
-        Params d{ff,td,packed[2],hq,down,0,0}; d.weightGroups=groups; d.weightStride=slotBytes; d.srcStride=stride; d.dstStride=stride;
-        dispatch(1,td,ff,d,dim/8,active);
-        cmd.pipelineBarrier(compute,vk::PipelineStageFlagBits::eHost,{},vk::MemoryBarrier(writeAccess,vk::AccessFlagBits::eHostRead),{},{});
-        cmd.end(); dev->resetFences(*fence); queue.submit(vk::SubmitInfo({}, {}, cmd),*fence);
-        require(dev->waitForFences(*fence,true,UINT64_MAX)==vk::Result::eSuccess,"Vulkan projection fence failed");
-        for(U32 a=0;a<active;++a)
-            hipCheck(hipMemcpyAsync(out+compact[a]*dim,host+down+a*stride,dim*4,hipMemcpyHostToDevice,stream));
-        hipCheck(hipStreamSynchronize(stream));
-        tokenRows++; picks+=active; misses+=missing;
+        uint64_t ready=++t.value,done=++t.value;
+        hipExternalSemaphoreSignalParams signal{};signal.params.fence.value=ready;
+        hipCheck(hipSignalExternalSemaphoresAsync(&t.hip,&signal,1,stream));
+        vk::TimelineSemaphoreSubmitInfo timeline(1,&ready,1,&done);
+        vk::PipelineStageFlags stages=vk::PipelineStageFlagBits::eAllCommands;
+        vk::SubmitInfo submit(*t.sem,stages,rec.cmd,*t.sem);submit.pNext=&timeline;
+        {std::lock_guard<std::mutex> lock(queueMutex);queue.submit(submit);}
+        hipExternalSemaphoreWaitParams wait{};wait.params.fence.value=done;
+        hipCheck(hipWaitExternalSemaphoresAsync(&t.hip,&wait,1,stream));
+    }
+    void report(){
+        auto* counter=static_cast<U32*>(info->ptr);
+        std::fprintf(stderr,"routed-vulkan calls=%llu projected_rows=%llu gpu_picks=%u unmapped=%u imports=%zu repacked=0 weight_staging_bytes=0\n",
+            (unsigned long long)calls,(unsigned long long)rows,counter[0],counter[1],imports.size());
+        require(counter[1]==0,"unmapped GPU expert in Maya routing plan");
     }
 };
-std::unique_ptr<Engine>& owner(){static std::unique_ptr<Engine> e;return e;}
+auto& mutex(){static std::mutex m;return m;}
+auto& owner(){static std::unique_ptr<Engine> e;return e;}
 }
-bool project(int layer,const int* ids,const unsigned long long* plan,const float* x,size_t xs,float* part,
-             int rows,int k,int d,int f,int tg,int td,const size_t offsets[3],float limit,void* rawStream) {
-    auto supported=[](int t){return t==16 || t==17 || t==29;};
-    if(layer<0 || d!=int(dim) || f!=int(ff) || !supported(tg) || !supported(td))return false;
-    require(rows>0 && rows<=int(maxRows) && k>0 && k<=int(maxPicks),"invalid decode shape");
-    std::lock_guard<std::mutex> lock(mutex());
-    auto& e=owner(); auto stream=static_cast<hipStream_t>(rawStream);
-    if(!e) {
-        int id; char bus[32]{};hipCheck(hipGetDevice(&id));hipCheck(hipDeviceGetPCIBusId(bus,sizeof(bus),id));
-        e=std::make_unique<Engine>(bus);
-    }
-    std::array<int,maxRows*maxPicks> hostIds{};
-    std::array<unsigned long long,maxRows*maxPicks> hostPlan{};
-    const size_t n=(rows-1)*maxPicks+k;
-    hipCheck(hipMemcpyAsync(hostIds.data(),ids,n*sizeof(int),hipMemcpyDeviceToHost,stream));
-    hipCheck(hipMemcpyAsync(hostPlan.data(),plan,n*sizeof(hostPlan[0]),hipMemcpyDeviceToHost,stream));
-    hipCheck(hipStreamSynchronize(stream));
-    for(int t=0;t<rows;++t)
-        e->row(layer,hostIds.data()+t*maxPicks,hostPlan.data()+t*maxPicks,x+t*xs,
-               part+t*maxPicks*d,k,tg,td,offsets,limit,stream);
-    if (++e->calls==1 || (e->calls%512)==0)
-        std::fprintf(stderr,"routed-vulkan calls=%llu projected_rows=%llu gpu_picks=%llu repacked=%llu\n",
-            (unsigned long long)e->calls,(unsigned long long)e->tokenRows,(unsigned long long)e->picks,(unsigned long long)e->misses);
+bool project(int layer,const Arenas& a,const unsigned long long* plan,const float* x,size_t xs,
+             float* part,int rows,int k,int d,int f,int tg,int td,const size_t off[3],float limit,void* rawStream){
+    auto supported=[](int t){return t==16||t==17||t==29;};
+    if(layer<0 || d!=int(dim)||f!=int(ff)||xs!=dim||!supported(tg)||!supported(td))return false;
+    require(rows>0 && rows<=int(maxRows) && k>0 && k<=int(groupSlots),"invalid routed shape");
+    std::lock_guard<std::mutex> lock(mutex());auto& e=owner();auto stream=static_cast<hipStream_t>(rawStream);
+    if(!e){int id;char bus[32]{};hipCheck(hipGetDevice(&id));hipCheck(hipDeviceGetPCIBusId(bus,sizeof(bus),id));e=std::make_unique<Engine>(bus);}
+    Key key{layer,rows,k,tg,td,{off[0],off[1],off[2]},limit,plan,x,part,{a.main,a.tail,a.stream}};
+    e->submit(stream,e->record(key));e->rows+=rows;
+    if(++e->calls==1 || e->calls%512==0){hipCheck(hipStreamSynchronize(stream));e->report();}
     return true;
 }
-void reset(){std::lock_guard<std::mutex> lock(mutex());owner().reset();}
+void reset(){
+    std::lock_guard<std::mutex> lock(mutex());
+    if(owner()){hipCheck(hipDeviceSynchronize());owner()->report();owner().reset();}
+}
 }
