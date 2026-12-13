@@ -12,8 +12,8 @@ int main(int argc,char** argv) try {
     require(argc==4,"usage: routed-vulkan-check fixtureA fixtureB output");
     std::vector<Fixture> fs; append_expert(fs,argv[1]);append_expert(fs,argv[2]);
     auto& f=fs.front(); constexpr int rows=2;
-    auto* blob=alloc<uint8_t>(2*f.weights.size()); auto* plan=alloc<unsigned long long>(16);
-    auto* x=alloc<float>(rows*f.dim);auto* part=alloc<float>(rows*8*f.dim);
+    auto* blob=alloc<uint8_t>(2*f.weights.size()); auto* plan=alloc<unsigned long long>(16*8);
+    auto* x=alloc<float>(16*f.dim);auto* part=alloc<float>(16*8*f.dim);
     for(int i=0;i<2;++i){
         check(hipMemcpy(blob+i*f.weights.size(),fs[i].weights.data(),f.weights.size(),hipMemcpyHostToDevice));
         check(hipMemcpy(x+i*f.dim,f.input.data(),f.dim*sizeof(float),hipMemcpyHostToDevice));
@@ -57,8 +57,8 @@ int main(int argc,char** argv) try {
     auto second=f.input;
     for(size_t j=0;j<second.size();++j)second[j]*=(j%3==0 ? -0.375f:1.75f);
     check(hipMemcpyAsync(x+f.dim,second.data(),f.dim*sizeof(float),hipMemcpyHostToDevice,stream));
-    auto compute=[&](const unsigned long long* pp,const float* xx,float* out,int n){
-        require(maya::ds4::routed_vk::project(0,{blob,nullptr,nullptr},pp,xx,f.dim,out,n,3,f.dim,f.ff,
+    auto compute=[&](const unsigned long long* pp,const float* xx,float* out,int n,int k=3){
+        require(maya::ds4::routed_vk::project(0,{blob,nullptr,nullptr},pp,xx,f.dim,out,n,k,f.dim,f.ff,
                                               f.gate_type,f.down_type,off,f.limit,stream),"unsupported rows");
     };
     compute(plan,x,part,2);
@@ -69,6 +69,28 @@ int main(int argc,char** argv) try {
     check(hipMemcpyAsync(result.data(),part,result.size()*4,hipMemcpyDeviceToHost,stream));
     check(hipStreamSynchronize(stream));
     require(result==batched,"different single-row and multi-row routed output");
+    // Exercise the last wave lane and the serial path used above 32 picks.
+    for (int n : {8, 9}) {
+        const int picks = 4;
+        std::vector<unsigned long long> addresses(n * 8);
+        for (int row = 0; row < n; ++row) {
+            const auto& input = row % 2 ? second : f.input;
+            check(hipMemcpyAsync(x + row*f.dim, input.data(), f.dim*4, hipMemcpyHostToDevice, stream));
+            addresses[row*8] = ptr[row%2];
+            addresses[row*8 + 3] = ptr[(row+1)%2];
+        }
+        check(hipMemcpyAsync(plan, addresses.data(), addresses.size()*sizeof(addresses[0]), hipMemcpyHostToDevice, stream));
+        std::vector<uint32_t> actual(n*8*f.dim), reference(actual.size());
+        check(hipMemsetAsync(part, 0x71, actual.size()*4, stream));
+        compute(plan, x, part, n, picks);
+        check(hipMemcpyAsync(actual.data(), part, actual.size()*4, hipMemcpyDeviceToHost, stream));
+        check(hipMemsetAsync(part, 0x71, actual.size()*4, stream));
+        for (int row = 0; row < n; ++row)
+            compute(plan + row*8, x + row*f.dim, part + row*8*f.dim, 1, picks);
+        check(hipMemcpyAsync(reference.data(), part, reference.size()*4, hipMemcpyDeviceToHost, stream));
+        check(hipStreamSynchronize(stream));
+        require(actual == reference, "routing across wave boundary changed expert output");
+    }
     check(hipStreamDestroy(stream));
     maya::ds4::routed_vk::reset();
     check(hipFree(blob));check(hipFree(plan));check(hipFree(x));check(hipFree(part));

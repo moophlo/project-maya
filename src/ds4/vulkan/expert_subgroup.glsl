@@ -88,36 +88,88 @@ void prepareHybrid() {
     }
 }
 
-void main() {
-    uint group = gl_WorkGroupID.x;
+#ifdef MAYA_DIRECT
+uint64_t mappedAddress(uint64_t h) {
+    for (uint i = 0; i < 3; ++i) {
+        Mapping m = regions[p.regionIndex + i];
+        if (h >= m.hip && h - m.hip < m.size) return m.vk + (h - m.hip);
+    }
+    return 0;
+}
+
+// A decode or short speculative window fits in one wave32. Read each route
+// once and group equal physical experts in registers before the projections.
+void routeWave(out uint numActive, out uint jobs, out uint invalid) {
     uint lane = gl_SubgroupInvocationID;
-    #ifdef MAYA_DIRECT
-    if(operation==0 && p.hiddenWidth==0 && group==0 && gl_WorkGroupID.y==0 && gl_LocalInvocationIndex==0){
-        uint numActive=0,jobs=0,invalid=0;
-        for(uint row=0; row<p.totalRows; ++row) for(uint pick=0; pick<p.picks; ++pick){
-            uint slot=row*8+pick;
-            uint64_t h=p.plan.address[slot];
-            if(h==0)continue;
-            uint64_t a=0;
-            for(int i=0;i<3;++i){
-                Mapping m=regions[p.regionIndex+i];
-                if(h>=m.hip && h-m.hip<m.size){a=m.vk+h-m.hip;break;}
+    uint slot = (lane / p.picks) * 8 + lane % p.picks;
+    uint64_t h = 0;
+    if (lane < p.totalRows * p.picks) h = p.plan.address[slot];
+    uint64_t address = h == 0 ? 0 : mappedAddress(h);
+    uint pending = subgroupBallot(address != 0).x;
+    numActive = bitCount(pending);
+    invalid = bitCount(subgroupBallot(h != 0 && address == 0).x);
+    uint base = routeMeta + 12;
+    if (address != 0)
+        data[base + 4 * 128 + bitCount(pending & gl_SubgroupLtMask.x)] = slot;
+
+    jobs = 0;
+    while (pending != 0) {
+        uint leader = uint(findLSB(pending));
+        uvec2 key = subgroupShuffle(unpackUint2x32(address), leader);
+        uint matching = pending & subgroupBallot(all(equal(unpackUint2x32(address), key))).x;
+        pending &= ~matching;
+        while (matching != 0) {
+            uint first = uint(findLSB(matching));
+            matching &= matching - 1;
+            uint partner = 0xffffffffu;
+            if (matching != 0) {
+                uint second = uint(findLSB(matching));
+                partner = (second / p.picks) * 8 + second % p.picks;
+                matching &= matching - 1;
             }
-            if(a==0){++invalid;continue;}
-            uint pbase=routeMeta+12;
-            data[pbase+4*128+numActive++]=slot;
-            uint j=0;
-            for(;j<jobs;++j){
-                uint pos=pbase+4*j;
-                if(data[pos+1]==0xffffffffu && data[pos+2]==uint(a) && data[pos+3]==uint(a>>32)){
-                    data[pos+1]=slot;break;
-                }
+            if (lane == first) {
+                uint pos = base + 4 * jobs;
+                data[pos] = slot;
+                data[pos + 1] = partner;
+                data[pos + 2] = key.x;
+                data[pos + 3] = key.y;
             }
-            if(j==jobs){
-                uint pos=pbase+4*jobs++;
-                data[pos]=slot;data[pos+1]=0xffffffffu;data[pos+2]=uint(a);data[pos+3]=uint(a>>32);
+            ++jobs;
+        }
+    }
+}
+
+void routeLongWindow(out uint numActive, out uint jobs, out uint invalid) {
+    numActive=0; jobs=0; invalid=0;
+    for(uint row=0; row<p.totalRows; ++row) for(uint pick=0; pick<p.picks; ++pick){
+        uint slot=row*8+pick;
+        uint64_t h=p.plan.address[slot];
+        if(h==0)continue;
+        uint64_t a = mappedAddress(h);
+        if(a==0){++invalid;continue;}
+        uint pbase=routeMeta+12;
+        data[pbase+4*128+numActive++]=slot;
+        uint j=0;
+        for(;j<jobs;++j){
+            uint pos=pbase+4*j;
+            if(data[pos+1]==0xffffffffu && data[pos+2]==uint(a) && data[pos+3]==uint(a>>32)){
+                data[pos+1]=slot;break;
             }
         }
+        if(j==jobs){
+            uint pos=pbase+4*jobs++;
+            data[pos]=slot;data[pos+1]=0xffffffffu;data[pos+2]=uint(a);data[pos+3]=uint(a>>32);
+        }
+    }
+}
+
+void prepareRoutes() {
+    uint numActive, jobs, invalid;
+    if (p.totalRows * p.picks <= 32)
+        routeWave(numActive, jobs, invalid);
+    else if (gl_LocalInvocationIndex == 0)
+        routeLongWindow(numActive, jobs, invalid);
+    if (gl_LocalInvocationIndex == 0) {
         atomicAdd(picks,numActive);
         atomicAdd(weightJobs,jobs);
         if(invalid!=0)atomicAdd(unmapped,invalid);
@@ -125,6 +177,15 @@ void main() {
         data[routeMeta+3]=72; data[routeMeta+4]=numActive;data[routeMeta+5]=1;
         data[routeMeta+6]=5120/p.roleRows;data[routeMeta+7]=jobs;data[routeMeta+8]=1;
     }
+}
+#endif
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    #ifdef MAYA_DIRECT
+    if (operation == 0 && p.hiddenWidth == 0 && group == 0 && gl_WorkGroupID.y == 0)
+        prepareRoutes();
     if(operation!=0){
         uint i=mapSlot();
         routeSlot=data[i];partnerSlot=data[i+1];

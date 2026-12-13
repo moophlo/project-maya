@@ -3,6 +3,7 @@
 #include <hip/hip_runtime_api.h>
 #include <hsa/hsa_ext_amd.h>
 #include <unistd.h>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,6 +68,10 @@ struct Engine {
     std::map<Key,Record> records;
     std::map<hipStream_t,Timeline> timelines;
     std::mutex queueMutex;
+    vk::UniqueQueryPool timer;
+    vk::CommandBuffer timerBegin, timerEnd;
+    uint64_t callbackCount = 0, samples = 0, timerMask = 0;
+    double periodNs = 0, gpuUs = 0, serviceUs = 0;
     uint64_t calls=0,rows=0;
     explicit Engine(const std::string& bus){
         vk::ApplicationInfo app("maya-routed-direct",1,"maya",1,VK_API_VERSION_1_2);
@@ -110,6 +115,24 @@ struct Engine {
         const fs::path spv=MAYA_ROUTED_SPV;auto code=load<U32>(spv,fs::file_size(spv)/4);
         shader=dev->createShaderModuleUnique({{},code.size()*4,code.data()});
         commandPool=dev->createCommandPoolUnique({{},family}); fence=dev->createFenceUnique({});
+        const char* profile = std::getenv("MAYA_VK_PROFILE");
+        if (profile && std::strcmp(profile, "1") == 0) {
+            unsigned bits = families[family].timestampValidBits;
+            require(bits > 0, "missing compute queue timestamp support");
+            timerMask = UINT64_MAX >> (64 - bits);
+            periodNs = gpu.getProperties().limits.timestampPeriod;
+            timer = dev->createQueryPoolUnique({{}, vk::QueryType::eTimestamp, 2});
+            auto cmds = dev->allocateCommandBuffers({*commandPool, vk::CommandBufferLevel::ePrimary, 2});
+            timerBegin = cmds[0];
+            timerEnd = cmds[1];
+            timerBegin.begin(vk::CommandBufferBeginInfo{});
+            timerBegin.resetQueryPool(*timer, 0, 2);
+            timerBegin.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *timer, 0);
+            timerBegin.end();
+            timerEnd.begin(vk::CommandBufferBeginInfo{});
+            timerEnd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timer, 1);
+            timerEnd.end();
+        }
         std::fprintf(stderr,"routed-vulkan device=%s dma_buf=1 weight_staging_bytes=0\n",bus.c_str());
     }
     Imported& allocation(const void* ptr){
@@ -210,6 +233,29 @@ struct Engine {
         cmd.end();
         return records.emplace(k,Record{this,cmd}).first->second;
     }
+    void submitCallback(vk::CommandBuffer cmd) {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        const bool sample = timer && (callbackCount % 61 == 0);
+        ++callbackCount;
+        std::array<vk::CommandBuffer,3> batch{timerBegin, cmd, timerEnd};
+        vk::SubmitInfo work({}, {}, cmd);
+        if (sample) work.setCommandBuffers(batch);
+        std::chrono::steady_clock::time_point start;
+        if (sample) start = std::chrono::steady_clock::now();
+        dev->resetFences(*fence);
+        queue.submit(work, *fence);
+        if (dev->waitForFences(*fence, true, UINT64_MAX) != vk::Result::eSuccess) std::abort();
+        if (sample) {
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            uint64_t ticks[2]{};
+            auto status = vkGetQueryPoolResults(*dev, *timer, 0, 2, sizeof(ticks), ticks,
+                                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (status != VK_SUCCESS) std::abort();
+            gpuUs += double((ticks[1] - ticks[0]) & timerMask) * periodNs / 1000;
+            serviceUs += std::chrono::duration<double, std::micro>(elapsed).count();
+            ++samples;
+        }
+    }
     void submit(hipStream_t stream,Record& rec){
         auto [it,first]=timelines.try_emplace(stream);
         Timeline& t=it->second;
@@ -230,10 +276,8 @@ struct Engine {
         }
         if(!t.hip){
             hipCheck(hipLaunchHostFunc(stream,[](void* arg){
-                auto& r=*static_cast<Record*>(arg);auto& e=*r.engine;
-                std::lock_guard<std::mutex> lock(e.queueMutex);
-                e.dev->resetFences(*e.fence);e.queue.submit(vk::SubmitInfo({}, {}, r.cmd),*e.fence);
-                if(e.dev->waitForFences(*e.fence,true,UINT64_MAX)!=vk::Result::eSuccess)std::abort();
+                auto& r = *static_cast<Record*>(arg);
+                r.engine->submitCallback(r.cmd);
             },&rec));
             return;
         }
@@ -248,6 +292,9 @@ struct Engine {
         hipCheck(hipWaitExternalSemaphoresAsync(&t.hip,&wait,1,stream));
     }
     void report(){
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (timer) std::fprintf(stderr, "routed-vulkan-profile callbacks=%llu samples=%llu gpu_us=%.1f service_us=%.1f\n",
+            (unsigned long long)callbackCount, (unsigned long long)samples, gpuUs, serviceUs);
         auto* counter=static_cast<U32*>(info->ptr);
         std::fprintf(stderr,"routed-vulkan calls=%llu projected_rows=%llu gpu_picks=%u unmapped=%u weight_jobs=%u imports=%zu repacked=0 weight_staging_bytes=0\n",
             (unsigned long long)calls,(unsigned long long)rows,counter[0],counter[1],counter[2],imports.size());
