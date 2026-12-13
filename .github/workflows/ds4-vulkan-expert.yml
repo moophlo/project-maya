@@ -1,0 +1,46 @@
+name: Check DeepSeek Vulkan expert
+on:
+  push:
+    branches: [vulkan-ds4]
+    paths:
+      - src/ds4/vulkan/**
+      - tools/ds4/vulkan_expert.py
+      - CMakeLists.txt
+      - .github/workflows/ds4-vulkan-expert.yml
+permissions:
+  contents: read
+jobs:
+  scalar-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install software Vulkan and validation layers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvulkan-dev mesa-vulkan-drivers \
+              glslang-tools spirv-tools vulkan-validationlayers ninja-build
+      - name: Compile expert and reference
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DMAYA_DS4_VULKAN_EXPERT_ONLY=ON
+          cmake --build build --parallel 2
+      - name: Validate command recording and all quantization pairs
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          bin=build/src/ds4/vulkan
+          for gate in IQ1_M IQ2_XXS IQ2_XS; do
+            for down in IQ1_M IQ2_XXS IQ2_XS; do
+              dir="$RUNNER_TEMP/$gate-$down"
+              python3 tools/ds4/vulkan_expert.py synthetic "$dir" --gate "$gate" --down "$down"
+              "$bin/maya-ds4-expert-reference" "$dir" "$dir/ref"
+              "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/result" software 2 2>&1 | tee "$dir/validation.log"
+              if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/validation.log"; then exit 1; fi
+              python3 tools/ds4/vulkan_expert.py compare "$dir/ref" "$dir/result"
+            done
+          done
