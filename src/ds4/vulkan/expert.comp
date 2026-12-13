@@ -35,6 +35,7 @@ layout(local_size_x = 32) in;
 #endif
 layout(constant_id = 0) const uint operation = 0;
 layout(constant_id = 1) const uint staticFormat = 0;
+layout(constant_id = 5) const bool wordLoads = false;
 layout(set=0, binding=0, std430) readonly buffer Weights { uint weights[]; };
 layout(set=0, binding=1, std430) readonly buffer Tables { uint grids[]; };
 layout(set=0, binding=2, std430) buffer Scratch { uint data[]; };
@@ -57,23 +58,44 @@ float swiglu(float gate, float up) {
 uint byteAt(uint i) { return bitfieldExtract(weights[i / 4], int(i % 4) * 8, 8); }
 uint halfAt(uint i) { return byteAt(i) | (byteAt(i + 1) << 8); }
 uint wordAt(uint i) { return halfAt(i) | (halfAt(i + 2) << 16); }
+// GGUF fields read here are at least halfword aligned. A 32-bit field
+// starting at byte 2 straddles two words. Use its last byte to identify the
+// second word so an aligned final field never reads past the buffer.
+uint halfEven(uint i) { return bitfieldExtract(weights[i / 4], int(i & 2u) * 8, 16); }
+uint wordEven(uint i) {
+    uint a = weights[i / 4], b = weights[(i + 3) / 4];
+    return (i & 2u) == 0 ? a : (a >> 16) | (b << 16);
+}
 uint withParity(uint signs) { return signs | (uint(bitCount(signs) & 1) << 7); }
 
 float dot32(uint block, uint group, uint x) {
     uint scaleBits, scales, aux = 0;
+    uint indices = 0, highBits = 0;
     if (weightFormat() == 29) {
-        uint lo = wordAt(block + 48), hi = wordAt(block + 52);
+        uint lo = wordLoads ? weights[(block + 48) / 4] : wordAt(block + 48);
+        uint hi = wordLoads ? weights[(block + 52) / 4] : wordAt(block + 52);
         scaleBits = ((lo >> 12) & 15) | ((lo >> 24) & 240) |
                     ((hi >> 4) & 3840) | ((hi >> 16) & 61440);
-        uint pair = halfAt(block + 48 + 2 * (group / 2)) >> (6 * (group % 2));
+        uint scalePair = wordLoads ? ((group < 4 ? lo : hi) >> (16 * ((group / 2) % 2))) :
+                                     halfAt(block + 48 + 2 * (group / 2));
+        uint pair = scalePair >> (6 * (group % 2));
+        if (wordLoads) {
+            indices = weights[(block + group * 4) / 4];
+            highBits = halfEven(block + 32 + group * 2);
+        }
         scales = (pair & 7) | (((pair >> 3) & 7) << 4);
     } else {
-        scaleBits = halfAt(block);
+        scaleBits = wordLoads ? halfEven(block) : halfAt(block);
         if (weightFormat() == 16) {
-            aux = wordAt(block + 6 + 8 * group);
+            aux = wordLoads ? wordEven(block + 6 + 8 * group) : wordAt(block + 6 + 8 * group);
+            if (wordLoads) indices = wordEven(block + 2 + 8 * group);
             scales = (aux >> 28) * 17;
         } else {
             scales = byteAt(block + 66 + group);
+            if (wordLoads) {
+                indices = wordEven(block + 2 + 8 * group);
+                highBits = wordEven(block + 6 + 8 * group);
+            }
         }
     }
 
@@ -82,14 +104,17 @@ float dot32(uint block, uint group, uint x) {
         uint index, signs = 0;
         int delta = 0;
         if (weightFormat() == 29) {
-            uint high = byteAt(block + 32 + group * 2 + octet / 2) >> (4 * (octet % 2));
-            index = 256 + 512 + byteAt(block + group * 4 + octet) + ((high & 7) << 8);
+            uint high = wordLoads ? highBits >> (4 * octet) :
+                                   byteAt(block + 32 + group * 2 + octet / 2) >> (4 * (octet % 2));
+            uint low = wordLoads ? bitfieldExtract(indices, int(octet * 8), 8) : byteAt(block + group * 4 + octet);
+            index = 256 + 512 + low + ((high & 7) << 8);
             delta = (high & 8) == 0 ? 1 : -1;
         } else if (weightFormat() == 16) {
-            index = byteAt(block + 2 + 8 * group + octet);
+            index = wordLoads ? bitfieldExtract(indices, int(octet * 8), 8) : byteAt(block + 2 + 8 * group + octet);
             signs = withParity((aux >> (7 * octet)) & 127);
         } else {
-            uint code = halfAt(block + 2 + 8 * group + 2 * octet);
+            uint code = wordLoads ? bitfieldExtract(octet < 2 ? indices : highBits, int(octet % 2) * 16, 16) :
+                                    halfAt(block + 2 + 8 * group + 2 * octet);
             index = 256 + (code & 511);
             signs = withParity(code >> 9);
         }

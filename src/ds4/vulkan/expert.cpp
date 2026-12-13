@@ -105,8 +105,9 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
     const bool fuseQuant = variant == "subgroup-q8";
-    const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut";
-    const bool tile = fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
+    const bool wordLoads = variant == "subgroup8-words" || variant == "subgroup8-words-lut";
+    const bool lookup = variant == "packed-lut" || variant == "subgroup8-lut" || variant == "subgroup8-words-lut";
+    const bool tile = wordLoads || fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
     const bool subgroup = tile || variant == "subgroup";
     const bool packedDot = lookup || subgroup || variant == "packed";
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
@@ -189,13 +190,13 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
         const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        const std::array<U32, 5> data = {operation, format, threads, rows, U32(lookup)};
+        const std::array<U32, 6> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads)};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
         if (subgroup) { map(2); map(3); }
-        if (packedDot) map(4);
+        if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
         if (subgroup) {
@@ -305,7 +306,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup-q8] [--gpu-time] [--poll-us N]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8] [--gpu-time] [--poll-us N]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false;
