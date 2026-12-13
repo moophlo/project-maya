@@ -23,3 +23,16 @@ For checkpoint data use `vulkan_expert.py extract DEST --pack PACK --model MODEL
 An ordinary Maya HIP build with `MAYA_BUILD_TESTS=ON` and `MAYA_DS4_HIP_EXPERT_REFERENCE=ON` provides the `maya-ds4-hip-expert` target. It calls Maya's existing `gguf::q8_round`, `iq::gate_up` and `iq::down` kernels. Pass the same arguments as for the Vulkan executable and compare the results with the same Python command.
 
 Each comparison checks the hidden vector and final output for finite values, relative L2 error and maximum error relative to the reference peak. Timings use three warmups followed by individual host submission-to-completion measurements. They exclude weight I/O, one-time uploads, pipeline setup and result readback. They measure microseconds per resident expert.
+
+## Timing the optional kernels
+
+After the iteration count, the probe accepts a variant. `baseline` is the default.
+`specialized` fixes the GGUF format at pipeline creation. `fused` also combines
+gate, up and SwiGLU. `packed` adds packed int8 activations and signed four-byte
+dot products, and requires VK_KHR_shader_integer_dot_product. Use the same
+fixture, device, and iteration count for each variant.
+
+Append `--gpu-time` after the variant to measure the command buffer with device
+timestamps. The ordinary run measures wall time from submission through fence
+completion. Compare wall time across HIP and Vulkan. Compare device timestamps
+across Vulkan variants. Each measurement excludes setup and weight upload.
