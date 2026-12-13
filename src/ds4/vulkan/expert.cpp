@@ -141,7 +141,8 @@ std::vector<U32> mixedCodebooks(const QuartetTables& q) {
 
 struct Admission {
     int runs = 0;
-    U32 admitted = 0;
+    U32 admitted = 0, waves = 8;
+    bool fixed = false, quartetLds = false;
     bool pinnedSource = false, dmaCache = false;
     bool gpuPack = false, verify = false, hostStage = false, waveQ8 = false, fuseQ8 = false;
 };
@@ -179,7 +180,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool trits = variant == "iq-format-trits";
     const bool hybrid = variant == "iq-format-hybrid" || trits;
     const bool direct = variant == "iq-format-raw";
-    require(hybrid || !(options.gpuPack || options.hostStage || options.waveQ8 || options.fuseQ8),
+    require(hybrid || !(options.gpuPack || options.hostStage || options.waveQ8 || options.fuseQ8 || options.fixed || options.quartetLds || options.waves != 8),
             "layout tuning flags require iq-format-hybrid");
     require(!options.verify || options.gpuPack, "--verify-pack requires --gpu-pack");
     require(!(options.hostStage && options.gpuPack), "choose one pack implementation");
@@ -196,7 +197,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const bool affine = variant == "iq-affine";
     const bool vectors = variant == "iq-planes-vectors" || affine;
     const bool quartets = affine || variant == "iq-quartets" || variant == "iq-quartets-shape";
-    const bool fixedShape = rowTile > 1 || vectors || variant == "iq-planes-shape" || variant == "iq-quartets-shape";
+    const bool fixedShape = options.fixed || rowTile > 1 || vectors || variant == "iq-planes-shape" || variant == "iq-quartets-shape";
     const bool planar = (compact && !direct) || signedPlanes || quartets || fixedShape || localTable || tile32 || variant == "iq-planes" || variant == "iq-planes-split2";
     const bool split = variant == "iq-words-split2" || variant == "iq-planes-split2";
     const bool wordLoads = direct || planar || split || variant == "subgroup8-words" || variant == "subgroup8-words-lut";
@@ -345,8 +346,12 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     const auto code = load<U32>(shader, fs::file_size(shader) / 4);
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
-        const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        U32 tableWords = 1;
+        const bool projection = operation == 1 || operation == 3 || operation == 4;
+        const U32 waves = projection ? options.waves : 8;
+        const U32 threads = width * ((tile && operation != 0) ? waves : 1u);
+        require(threads <= props.limits.maxComputeWorkGroupInvocations && threads <= props.limits.maxComputeWorkGroupSize[0],
+                "workgroup too large for this device");
+        U32 tableWords = options.quartetLds && !trits && projection && format == 29 ? 162u : 1u;
         if (localTable && operation != 0) {
             tableWords = format == 29 ? 4096u : (format == 16 ? 512u : 1024u);
             require(tableWords * sizeof(U32) + 1024 <= props.limits.maxComputeSharedMemorySize,
@@ -375,7 +380,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     require(specialize || variant == "baseline", "unknown expert variant: " + variant);
     auto readKernel = streamRead ? pipeline(5, 0) : vk::UniquePipeline{};
     auto quant = pipeline(0, 0);
-    const U32 downRows = tile32 ? 32 : (tile ? 8 * rowTile : 1);
+    const U32 downRows = tile32 ? 32 : (tile ? options.waves * rowTile : 1);
     const U32 gateRows = fuseQuant ? 32 : downRows;
     auto gateUp = pipeline(fuseQuant ? 4 : (fused ? 3 : 1), specialize ? f.gate_type : 0, gateRows);
     auto down = pipeline(1, specialize ? f.down_type : 0, downRows);
@@ -663,7 +668,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--pinned-source] [--dma-cache] [--verify-pack] [--host-stage] [--wave-q8] [--fuse-q8] [--admission-runs N] [--admit-experts N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8|iq-planes-direct|iq-planes-mask|iq-format-table|iq-format-hybrid|iq-format-raw|iq-format-trits] [--gpu-pack] [--pinned-source] [--dma-cache] [--verify-pack] [--host-stage] [--workgroup-waves N] [--fixed-shape] [--quartet-lds] [--wave-q8] [--fuse-q8] [--admission-runs N] [--admit-experts N] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
@@ -673,7 +678,15 @@ int main(int argc, char** argv) try {
     Admission options;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
-        if (option == "--admit-experts" && i+1 < argc) {
+        if (option == "--fixed-shape") options.fixed = true;
+        else if (option == "--quartet-lds") options.quartetLds = true;
+        else if (option == "--workgroup-waves" && i+1 < argc) {
+            const int waves = std::stoi(argv[++i]);
+            require(waves == 1 || waves == 2 || waves == 4 || waves == 8 || waves == 16,
+                    "workgroup waves must be 1, 2, 4, 8 or 16");
+            options.waves = U32(waves);
+        }
+        else if (option == "--admit-experts" && i+1 < argc) {
             const int count = std::stoi(argv[++i]);
             require(count >= 1 && count <= 64, "admission count must be in [1,64]");
             options.admitted = U32(count);

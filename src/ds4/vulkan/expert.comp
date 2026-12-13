@@ -156,7 +156,7 @@ shared uint localGrid[tableWords];
 uint gridStart() { return weightFormat() == 29 ? 768u : (weightFormat() == 16 ? 0u : 256u); }
 void prepareGrid() {
     if (tableWords > 1) {
-        uint start = 2 * gridStart();
+        uint start = tableWords == 162 ? 3584 : 2 * gridStart();
         for (uint j = gl_LocalInvocationIndex; j < tableWords; j += gl_WorkGroupSize.x) localGrid[j] = grids[start + j];
         barrier();
     }
@@ -240,7 +240,8 @@ float dotQuartets(uint matrix, uint group, uint x) {
     for (uint j = 0; j < 8; ++j) {
         uint id = bitfieldExtract(j < 4 ? low0 : low1, int(j%4)*8, 8);
         id += iq1 ? (mixedTable == 2 ? 3584u : 1296u) : (((meta >> (3*j)) & 7) << 8);
-        sums[j/4] += dotI8x4(int(grids[id]), int(data[activationIndex(x,j)]), 0);
+        uint code = tableWords == 162 ? localGrid[id-3584] : grids[id];
+        sums[j/4] += dotI8x4(int(code), int(data[activationIndex(x,j)]), 0);
     }
     int total = sums[0]*int(2*(scales&15)+1) + sums[1]*int(2*(scales>>4)+1);
     return float(total) * ((unpackHalf2x16(d).x * 0.125) *
