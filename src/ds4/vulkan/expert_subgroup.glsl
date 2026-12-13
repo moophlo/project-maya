@@ -43,6 +43,22 @@ void main() {
 
     prepareGrid();
     uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
+    if (rowTile > 1) {
+        uint row = group * rowsPerGroup + gl_SubgroupID * rowTile + lane % rowTile;
+        uint groupsPerRow = matrixCols()/32;
+        precise float gate = 0.0, up = 0.0;
+        for (uint g = lane/rowTile; g < groupsPerRow; g += fixedWidth/rowTile) {
+            uint j = row*groupsPerRow + g;
+            gate += dot32(0, g%8, g*32, gateBase(), j, 0);
+            if (operation != 1) up += dot32(0, g%8, g*32, upBase(), j, 0);
+        }
+        for (uint step = fixedWidth/2; step >= rowTile; step /= 2) {
+            gate += subgroupShuffleXor(gate, step);
+            if (operation != 1) up += subgroupShuffleXor(up, step);
+        }
+        if (lane < rowTile) data[outputBase()+row] = floatBitsToUint(operation == 1 ? gate : swiglu(gate,up));
+        return;
+    }
     for (uint slot = gl_SubgroupID; slot < rowsPerGroup; slot += gl_NumSubgroups) {
         uint row = group * rowsPerGroup + slot;
         uint base = row * (matrixCols() / 256) * bytes;
