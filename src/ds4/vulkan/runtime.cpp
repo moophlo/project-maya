@@ -92,8 +92,8 @@ struct Engine {
         auto book=mixedCodebooks(*std::make_unique<QuartetTables>());
         tables=std::make_unique<Buffer>(*dev,gpu,book.size()*4);
         std::memcpy(tables->ptr,book.data(),book.size()*4);
-        info=std::make_unique<Buffer>(*dev,gpu,8+256*3*sizeof(Region));
-        std::memset(info->ptr,0,8+256*3*sizeof(Region));
+        info=std::make_unique<Buffer>(*dev,gpu,16+256*3*sizeof(Region));
+        std::memset(info->ptr,0,16+256*3*sizeof(Region));
         scratch=std::make_unique<Buffer>(*dev,gpu,(maxRows*groupSlots*stride+12+5*maxRows*groupSlots)*4,false,vk::BufferUsageFlagBits::eIndirectBuffer);
         std::array<vk::DescriptorSetLayoutBinding,3> bindings;
         for(U32 i=0;i<3;++i)bindings[i]=vk::DescriptorSetLayoutBinding(i,storage,1,stage);
@@ -172,7 +172,7 @@ struct Engine {
         std::array<const void*,3> regionKey{k.arenas[0],k.arenas[1],k.arenas[2]};
         auto idx=regionSets.emplace(regionKey,regionSets.size());
         require(idx.first->second<256,"too many routed arenas");p.index=idx.first->second*3;p.totalRows=k.rows;
-        auto* list=reinterpret_cast<Region*>(static_cast<char*>(info->ptr)+8)+p.index;
+        auto* list=reinterpret_cast<Region*>(static_cast<char*>(info->ptr)+16)+p.index;
         for(int i=0;i<3;++i)if(k.arenas[i]){
             auto& a=track(k.arenas[i]);
             if(idx.second)list[i]={a.base,a.bytes,a.address};
@@ -249,8 +249,8 @@ struct Engine {
     }
     void report(){
         auto* counter=static_cast<U32*>(info->ptr);
-        std::fprintf(stderr,"routed-vulkan calls=%llu projected_rows=%llu gpu_picks=%u unmapped=%u imports=%zu repacked=0 weight_staging_bytes=0\n",
-            (unsigned long long)calls,(unsigned long long)rows,counter[0],counter[1],imports.size());
+        std::fprintf(stderr,"routed-vulkan calls=%llu projected_rows=%llu gpu_picks=%u unmapped=%u weight_jobs=%u imports=%zu repacked=0 weight_staging_bytes=0\n",
+            (unsigned long long)calls,(unsigned long long)rows,counter[0],counter[1],counter[2],imports.size());
         require(counter[1]==0,"unmapped GPU expert in Maya routing plan");
     }
 };

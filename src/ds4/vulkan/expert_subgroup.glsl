@@ -119,6 +119,7 @@ void main() {
             }
         }
         atomicAdd(picks,numActive);
+        atomicAdd(weightJobs,jobs);
         if(invalid!=0)atomicAdd(unmapped,invalid);
         data[routeMeta]=2304/p.roleRows; data[routeMeta+1]=jobs;data[routeMeta+2]=1;
         data[routeMeta+3]=72; data[routeMeta+4]=numActive;data[routeMeta+5]=1;
