@@ -84,10 +84,11 @@ std::vector<uint64_t> signedCodebooks() {
     return table;
 }
 
-void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead) {
+void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial, bool scoped, bool streamRead, U32 bankCount) {
     const auto& f = fixtures.front();
     const U32 expertCount = U32(fixtures.size());
     const bool grid = expertCount > 1 && !serial;
+    require(bankCount == 1 || (!serial && !stageTime), "rotating weights use one group per submission");
     require(!serial || (expertCount > 1 && !gpuTime), "serial control needs multiple experts and host timing");
     vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
     auto instance = vk::createInstanceUnique({{}, &app});
@@ -211,6 +212,15 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
             std::memcpy(dest, expert.weights.data(), expert.weights.size());
         }
     }
+    // Separate device allocations, same mathematical operands. Each measured
+    // iteration chooses one bank. No copies, eviction commands or extra fences
+    // are inserted in the interval.
+    std::vector<std::unique_ptr<Buffer>> otherBanks;
+    for (U32 bank = 1; bank < bankCount; ++bank) {
+        otherBanks.emplace_back(std::make_unique<Buffer>(*dev, gpu, expertCount * residentSize));
+        std::memcpy(otherBanks.back()->ptr, weights.ptr, expertCount * residentSize);
+    }
+    std::cout << "weight_banks " << bankCount << '\n';
     using namespace ik2_iq::host;
     const auto expanded = lookup ? signedCodebooks() : std::vector<uint64_t>{};
     const size_t tableBytes = quartets ? sizeof(quartet->gpu) : lookup ? expanded.size() * sizeof(uint64_t) :
@@ -244,7 +254,8 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     vk::PushConstantRange constants(stage, 0, sizeof(Params));
     auto layout = dev->createPipelineLayoutUnique({{}, *descLayout, constants});
     fs::path shader = MAYA_EXPERT_SPV;
-    if (packedDot) shader.replace_filename(subgroup ? "expert-subgroup.spv" : "expert-packed.spv");
+    if (rowTile > 1) shader.replace_filename("expert-rows.spv");
+    else if (packedDot) shader.replace_filename(subgroup ? "expert-subgroup.spv" : "expert-packed.spv");
     const auto code = load<U32>(shader, fs::file_size(shader) / 4);
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
@@ -283,16 +294,20 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
     auto gateUp = pipeline(fuseQuant ? 4 : (fused ? 3 : 1), specialize ? f.gate_type : 0, gateRows);
     auto down = pipeline(1, specialize ? f.down_type : 0, downRows);
     auto activation = fused ? vk::UniquePipeline{} : pipeline(2, 0);
-    vk::DescriptorPoolSize poolSize(storage, 3);
-    auto pool = dev->createDescriptorPoolUnique({{}, 1, poolSize});
-    auto set = dev->allocateDescriptorSets({*pool, *descLayout}).front();
-    const vk::Buffer handles[] = {*weights.buffer, *tables.buffer, *scratch.buffer};
-    for (U32 i = 0; i < 3; ++i) {
-        vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
-        dev->updateDescriptorSets(vk::WriteDescriptorSet(set, i, 0, 1, storage, nullptr, &info), {});
+    vk::DescriptorPoolSize poolSize(storage, 3 * bankCount);
+    auto pool = dev->createDescriptorPoolUnique({{}, bankCount, poolSize});
+    std::vector<vk::DescriptorSetLayout> bankLayouts(bankCount, *descLayout);
+    auto sets = dev->allocateDescriptorSets({*pool, bankLayouts});
+    for (U32 bank = 0; bank < bankCount; ++bank) {
+        const auto& weightBuffer = bank == 0 ? weights : *otherBanks[bank - 1];
+        const vk::Buffer handles[] = {*weightBuffer.buffer, *tables.buffer, *scratch.buffer};
+        for (U32 i = 0; i < 3; ++i) {
+            vk::DescriptorBufferInfo info(handles[i], 0, VK_WHOLE_SIZE);
+            dev->updateDescriptorSets(vk::WriteDescriptorSet(sets[bank], i, 0, 1, storage, nullptr, &info), {});
+        }
     }
     auto cmdPool = dev->createCommandPoolUnique({{}, family});
-    auto commands = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, serial ? expertCount : 1u});
+    auto commands = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, serial ? expertCount : bankCount});
     auto fence = dev->createFenceUnique({});
     vk::UniqueQueryPool timestamps;
     const auto bits = families[family].timestampValidBits;
@@ -303,7 +318,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         require(bits > 0, "queue does not support timestamps");
         timestamps = dev->createQueryPoolUnique({{}, vk::QueryType::eTimestamp, queryCapacity});
     }
-    auto record = [&](vk::CommandBuffer cmd, U32 first) {
+    auto record = [&](vk::CommandBuffer cmd, U32 first, vk::DescriptorSet set) {
         cmd.begin(vk::CommandBufferBeginInfo{});
         if (gpuTime) {
             cmd.resetQueryPool(*timestamps, 0, queryCapacity);
@@ -364,7 +379,7 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         }
         cmd.end();
     };
-    for (U32 i = 0; i < commands.size(); ++i) record(commands[i], i);
+    for (U32 i = 0; i < commands.size(); ++i) record(commands[i], serial ? i : 0, sets[serial ? 0 : i]);
     auto submitOne = [&](vk::CommandBuffer cmd) {
         vk::SubmitInfo submit({}, {}, cmd);
         dev->resetFences(*fence);
@@ -377,8 +392,14 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
         }
         require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
     };
+    U32 nextBank = 0;
     auto submitAndWait = [&] {
-        for (auto cmd : commands) submitOne(cmd);
+        if (serial) {
+            for (auto cmd : commands) submitOne(cmd);
+        } else {
+            submitOne(commands[nextBank]);
+            if (++nextBank == bankCount) nextBank = 0;
+        }
     };
     if (gpuTime) {
         const uint64_t mask = UINT64_MAX >> (64 - bits);
@@ -436,13 +457,13 @@ void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2|iq-planes-rows32|iq-planes-lds8|iq-planes-lds32|iq-planes-shape|iq-quartets|iq-quartets-shape|iq-affine|iq-planes-vectors|iq-row2|iq-row4|iq-row8] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts] [--scoped-barriers] [--stream-read] [--weight-banks 1..3]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     bool gpuTime = false, stageTime = false, computeOnly = false, serial = false, scoped = false, streamRead = false;
     std::vector<Fixture> fixtures;
     append_expert(fixtures, argv[1]);
-    int pollUs = 0;
+    int pollUs = 0, banks = 1;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--gpu-time") gpuTime = true;
@@ -451,12 +472,16 @@ int main(int argc, char** argv) try {
         else if (option == "--expert" && i + 1 < argc) append_expert(fixtures, argv[++i]);
         else if (option == "--scoped-barriers") scoped = true;
         else if (option == "--stream-read") streamRead = true;
+        else if (option == "--weight-banks" && i + 1 < argc) {
+            banks = std::stoi(argv[++i]);
+            require(banks >= 1 && banks <= 3, "weight banks must be in [1,3]");
+        }
         else if (option == "--serial-experts") serial = true;
         else if (option == "--poll-us" && i + 1 < argc) {
             pollUs = std::stoi(argv[++i]);
             require(pollUs >= 0 && pollUs <= 1000, "poll limit must be in [0,1000] us");
         } else throw std::runtime_error("unknown or incomplete option: " + option);
     }
-    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial, scoped, streamRead);
+    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial, scoped, streamRead, U32(banks));
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -43,6 +43,7 @@ void main() {
 
     prepareGrid();
     uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
+#ifdef MAYA_ROWS
     if (rowTile > 1) {
         uint row = group * rowsPerGroup + gl_SubgroupID * rowTile + lane % rowTile;
         uint groupsPerRow = matrixCols()/32;
@@ -59,6 +60,7 @@ void main() {
         if (lane < rowTile) data[outputBase()+row] = floatBitsToUint(operation == 1 ? gate : swiglu(gate,up));
         return;
     }
+#endif
     for (uint slot = gl_SubgroupID; slot < rowsPerGroup; slot += gl_NumSubgroups) {
         uint row = group * rowsPerGroup + slot;
         uint base = row * (matrixCols() / 256) * bytes;

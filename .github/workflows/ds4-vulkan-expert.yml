@@ -37,6 +37,7 @@ jobs:
           ln -s "$bin/expert.spv" expert.spv
           ln -s "$bin/expert-packed.spv" expert-packed.spv
           ln -s "$bin/expert-subgroup.spv" expert-subgroup.spv
+          ln -s "$bin/expert-rows.spv" expert-rows.spv
           spirv-dis "$bin/expert-packed.spv" -o "$RUNNER_TEMP/packed.spvasm"
           grep -Eq 'OpSDot(KHR)? ' "$RUNNER_TEMP/packed.spvasm"
           for gate in IQ1_M IQ2_XXS IQ2_XS; do
@@ -71,16 +72,16 @@ jobs:
               python3 tools/ds4/vulkan_expert.py compare "$second/ref" "$dir/group.1"
             done
           done
-          "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/check" software 2 iq-planes --expert "$second" --scoped-barriers 2>&1 | tee "$dir/scope.log"
+          "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/check" software 2 iq-planes --expert "$second" --scoped-barriers --weight-banks 3 2>&1 | tee "$dir/scope.log"
           if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/scope.log"; then exit 1; fi
           python3 tools/ds4/vulkan_expert.py compare "$second/ref" "$dir/check.1"
-          "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/check" software 2 iq-planes --expert "$second" --stream-read --gpu-time 2>&1 | tee "$dir/stream.log"
+          "$bin/maya-ds4-vulkan-expert" "$dir" "$dir/check" software 2 iq-planes --expert "$second" --stream-read --gpu-time --weight-banks 3 2>&1 | tee "$dir/stream.log"
           grep -q '^verified_read_bytes ' "$dir/stream.log"
           if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-' "$dir/stream.log"; then exit 1; fi
       - name: Package native Linux probes and shader
         run: |
           tar -czf "$RUNNER_TEMP/expert-probes.tgz" -C build/src/ds4/vulkan \
-            expert.spv expert-packed.spv expert-subgroup.spv maya-ds4-expert-reference maya-ds4-vulkan-expert
+            expert.spv expert-packed.spv expert-subgroup.spv expert-rows.spv maya-ds4-expert-reference maya-ds4-vulkan-expert
       - uses: actions/upload-artifact@v4
         with:
           name: expert-probes-linux-amd64
