@@ -15,8 +15,8 @@ constexpr auto readAccess = vk::AccessFlagBits::eShaderRead;
 constexpr auto writeAccess = vk::AccessFlagBits::eShaderWrite;
 constexpr auto storage = vk::DescriptorType::eStorageBuffer;
 using U32 = uint32_t;
-struct Params { U32 cols, format, matrix, src, dst, up; float limit; U32 quantDst = 0, hiddenWidth = 0, weightGroups = 0; };
-static_assert(sizeof(Params) == 40);
+struct Params { U32 cols, format, matrix, src, dst, up; float limit; U32 quantDst = 0, hiddenWidth = 0, weightGroups = 0, weightStride = 0, srcStride = 0, dstStride = 0; };
+static_assert(sizeof(Params) == 52);
 
 std::string pci_address(vk::PhysicalDevice gpu) {
     for (const auto& ext : gpu.enumerateDeviceExtensionProperties()) {
@@ -83,7 +83,11 @@ std::vector<uint64_t> signedCodebooks() {
     return table;
 }
 
-void run(const Fixture& f, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly) {
+void run(const std::vector<Fixture>& fixtures, const fs::path& output, const std::string& selector, int iterations, const std::string& variant, bool gpuTime, int pollUs, bool stageTime, bool computeOnly, bool serial) {
+    const auto& f = fixtures.front();
+    const U32 expertCount = U32(fixtures.size());
+    const bool grid = expertCount > 1 && !serial;
+    require(!serial || (expertCount > 1 && !gpuTime), "serial control needs multiple experts and host timing");
     vk::ApplicationInfo app("maya-ds4-vulkan-expert", 1, "Maya", 1, VK_API_VERSION_1_1);
     auto instance = vk::createInstanceUnique({{}, &app});
     vk::PhysicalDevice gpu;
@@ -114,6 +118,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     const bool tile = wordLoads || fuseQuant || variant == "subgroup8" || variant == "subgroup8-lut";
     const bool subgroup = tile || variant == "subgroup";
     const bool packedDot = lookup || subgroup || variant == "packed";
+    require(expertCount == 1 || (subgroup && !fuseQuant), "multi-expert probe needs an unfused-Q8 subgroup variant");
     vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
     vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
     const char* extensionNames[] = {VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
@@ -161,15 +166,19 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto dev = gpu.createDeviceUnique(deviceInfo);
     auto queue = dev->getQueue(family, 0);
 
-    Buffer weights(*dev, gpu, f.weights.size());
-    if (planar) {
-        const auto start = std::chrono::steady_clock::now();
-        const auto planes = make_iq_planes(f);
-        const auto elapsed = std::chrono::steady_clock::now() - start;
-        std::cout << "repack_us " << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
-        std::memcpy(weights.ptr, planes.data(), planes.size());
-    } else {
-        std::memcpy(weights.ptr, f.weights.data(), f.weights.size());
+    Buffer weights(*dev, gpu, expertCount * f.weights.size());
+    for (U32 i = 0; i < expertCount; ++i) {
+        const auto& expert = fixtures[i];
+        auto* dest = static_cast<uint8_t*>(weights.ptr) + i * f.weights.size();
+        if (planar) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto planes = make_iq_planes(expert);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            std::cout << "repack_us " << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
+            std::memcpy(dest, planes.data(), planes.size());
+        } else {
+            std::memcpy(dest, expert.weights.data(), expert.weights.size());
+        }
     }
     using namespace ik2_iq::host;
     const auto expanded = lookup ? signedCodebooks() : std::vector<uint64_t>{};
@@ -188,7 +197,8 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 
     const U32 x = 0, xq = f.dim, gate = xq + f.dim + f.dim / 32, up = gate + f.ff;
     const U32 hidden = up + f.ff, hq = hidden + f.ff, out = hq + f.ff + f.ff / 32;
-    Buffer scratch(*dev, gpu, (out + f.dim) * sizeof(float));
+    const U32 scratchStride = out + f.dim;
+    Buffer scratch(*dev, gpu, expertCount * scratchStride * sizeof(float));
     std::memcpy(scratch.ptr, f.input.data(), f.dim * sizeof(float));
     const auto stage = vk::ShaderStageFlagBits::eCompute;
     std::array<vk::DescriptorSetLayoutBinding,3> bindings;
@@ -202,12 +212,12 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format, U32 rows = 1) {
         const U32 threads = width * ((tile && operation != 0) ? 8u : 1u);
-        const std::array<U32, 8> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads), U32(planar), split ? 2u : 1u};
+        const std::array<U32, 9> data = {operation, format, threads, rows, U32(lookup), U32(wordLoads), U32(planar), split ? 2u : 1u, U32(grid)};
         std::vector<vk::SpecializationMapEntry> entries;
         auto map = [&](U32 id) { entries.emplace_back(id, U32(id * sizeof(U32)), sizeof(U32)); };
         map(0);
         map(1);
-        if (subgroup) { map(2); map(3); map(6); map(7); }
+        if (subgroup) { map(2); map(3); map(6); map(7); map(8); }
         if (packedDot) { map(4); map(5); }
         vk::SpecializationInfo spec(U32(entries.size()), entries.data(), sizeof(data), data.data());
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
@@ -235,7 +245,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
         dev->updateDescriptorSets(vk::WriteDescriptorSet(set, i, 0, 1, storage, nullptr, &info), {});
     }
     auto cmdPool = dev->createCommandPoolUnique({{}, family});
-    auto cmd = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, 1}).front();
+    auto commands = dev->allocateCommandBuffers({*cmdPool, vk::CommandBufferLevel::ePrimary, serial ? expertCount : 1u});
     auto fence = dev->createFenceUnique({});
     vk::UniqueQueryPool timestamps;
     const auto bits = families[family].timestampValidBits;
@@ -246,46 +256,57 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
         require(bits > 0, "queue does not support timestamps");
         timestamps = dev->createQueryPoolUnique({{}, vk::QueryType::eTimestamp, queryCapacity});
     }
-    cmd.begin(vk::CommandBufferBeginInfo{});
-    if (gpuTime) {
-        cmd.resetQueryPool(*timestamps, 0, queryCapacity);
-        cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *timestamps, 0);
-    }
-    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, set, {});
-    auto barrier = [&](auto srcStage, auto dstStage, auto srcAccess, auto dstAccess) {
-        cmd.pipelineBarrier(srcStage, dstStage, {}, vk::MemoryBarrier(srcAccess, dstAccess), {}, {});
-    };
-    auto dispatch = [&](const char* name, vk::Pipeline kernel, U32 groups, Params p) {
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, kernel);
-        p.weightGroups = (f.dim / 32) * f.ff;
-        cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
-        cmd.dispatch(groups, 1, 1);
-        barrier(compute, compute, writeAccess, readAccess | writeAccess);
-        if (stageTime) {
-            stageNames.emplace_back(name);
+    auto record = [&](vk::CommandBuffer cmd, U32 first) {
+        cmd.begin(vk::CommandBufferBeginInfo{});
+        if (gpuTime) {
+            cmd.resetQueryPool(*timestamps, 0, queryCapacity);
+            cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *timestamps, 0);
+        }
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, set, {});
+        auto barrier = [&](auto srcStage, auto dstStage, auto srcAccess, auto dstAccess) {
+            cmd.pipelineBarrier(srcStage, dstStage, {}, vk::MemoryBarrier(srcAccess, dstAccess), {}, {});
+        };
+        auto dispatch = [&](const char* name, vk::Pipeline kernel, U32 groups, Params p, bool sharedInput = false, bool sharedOutput = false) {
+            p.weightStride = U32(f.weights.size());
+            p.srcStride = sharedInput ? 0u : scratchStride;
+            p.dstStride = sharedOutput ? 0u : scratchStride;
+            p.src += first * p.srcStride;
+            p.dst += first * p.dstStride;
+            p.quantDst += first * p.dstStride;
+            p.matrix += first * p.weightStride;
+            p.up += first * p.weightStride;
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, kernel);
+            p.weightGroups = (f.dim / 32) * f.ff;
+            cmd.pushConstants(*layout, stage, 0, sizeof(p), &p);
+            cmd.dispatch(groups, grid && !sharedOutput ? expertCount : 1u, 1);
+            barrier(compute, compute, writeAccess, readAccess | writeAccess);
+            if (stageTime) {
+                stageNames.emplace_back(name);
+                cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, usedQueries++);
+            }
+        };
+        barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
+        dispatch("input_q8", *quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0}, true, true);
+        if (fused) {
+            dispatch("gate_up", *gateUp, f.ff / gateRows,
+                     {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff}, true);
+        } else {
+            dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
+            dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
+            dispatch("activation", *activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
+        }
+        if (!fuseQuant) dispatch("hidden_q8", *quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
+        dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
+        barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
+        if (gpuTime) {
+            if (stageTime) stageNames.emplace_back("completion");
             cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, usedQueries++);
         }
+        cmd.end();
     };
-    barrier(vk::PipelineStageFlagBits::eHost, compute, vk::AccessFlagBits::eHostWrite, readAccess);
-    dispatch("input_q8", *quant, f.dim / 32, {f.dim, 0, 0, x, xq, 0, 0});
-    if (fused) {
-        dispatch("gate_up", *gateUp, f.ff / gateRows,
-                 {f.dim, f.gate_type, f.offset[0], xq, hidden, f.offset[1], f.limit, hq, f.ff});
-    } else {
-        dispatch("gate", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[0], xq, gate, 0, 0});
-        dispatch("up", *gateUp, f.ff, {f.dim, f.gate_type, f.offset[1], xq, up, 0, 0});
-        dispatch("activation", *activation, f.ff / 32, {f.ff, 0, 0, gate, hidden, up, f.limit});
-    }
-    if (!fuseQuant) dispatch("hidden_q8", *quant, f.ff / 32, {f.ff, 0, 0, hidden, hq, 0, 0});
-    dispatch("down", *down, f.dim / downRows, {f.ff, f.down_type, f.offset[2], hq, out, 0, 0});
-    barrier(compute, vk::PipelineStageFlagBits::eHost, writeAccess, vk::AccessFlagBits::eHostRead);
-    if (gpuTime) {
-        if (stageTime) stageNames.emplace_back("completion");
-        cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timestamps, usedQueries++);
-    }
-    cmd.end();
-    vk::SubmitInfo submit({}, {}, cmd);
-    auto submitAndWait = [&] {
+    for (U32 i = 0; i < commands.size(); ++i) record(commands[i], i);
+    auto submitOne = [&](vk::CommandBuffer cmd) {
+        vk::SubmitInfo submit({}, {}, cmd);
         dev->resetFences(*fence);
         queue.submit(submit, *fence);
         if (pollUs > 0) {
@@ -295,6 +316,9 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
             } while (std::chrono::steady_clock::now() < until);
         }
         require(dev->waitForFences(*fence, true, UINT64_MAX) == vk::Result::eSuccess, "GPU fence failed");
+    };
+    auto submitAndWait = [&] {
+        for (auto cmd : commands) submitOne(cmd);
     };
     if (gpuTime) {
         const uint64_t mask = UINT64_MAX >> (64 - bits);
@@ -328,28 +352,35 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 #endif
     }
     auto* words = static_cast<float*>(scratch.ptr);
-    save(output.string() + ".hidden", words + hidden, f.ff);
-    save(output, words + out, f.dim);
+    for (U32 i = 0; i < expertCount; ++i) {
+        const auto dest = expert_output(output, i);
+        save(dest + ".hidden", words + i * scratchStride + hidden, f.ff);
+        save(dest, words + i * scratchStride + out, f.dim);
+    }
 }
 }
 int main(int argc, char** argv) try {
     require(argc >= 5,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue]");
+            "[baseline|specialized|fused|packed|packed-lut|subgroup|subgroup8|subgroup8-lut|subgroup8-words|subgroup8-words-lut|subgroup-q8|iq-planes|iq-words-split2|iq-planes-split2] [--gpu-time|--stage-time] [--poll-us N] [--compute-queue] [--expert FIXTURE]... [--serial-experts]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
-    bool gpuTime = false, stageTime = false, computeOnly = false;
+    bool gpuTime = false, stageTime = false, computeOnly = false, serial = false;
+    std::vector<Fixture> fixtures;
+    append_expert(fixtures, argv[1]);
     int pollUs = 0;
     for (int i = 6; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--gpu-time") gpuTime = true;
         else if (option == "--stage-time") stageTime = gpuTime = true;
         else if (option == "--compute-queue") computeOnly = true;
+        else if (option == "--expert" && i + 1 < argc) append_expert(fixtures, argv[++i]);
+        else if (option == "--serial-experts") serial = true;
         else if (option == "--poll-us" && i + 1 < argc) {
             pollUs = std::stoi(argv[++i]);
             require(pollUs >= 0 && pollUs <= 1000, "poll limit must be in [0,1000] us");
         } else throw std::runtime_error("unknown or incomplete option: " + option);
     }
-    run(Fixture(argv[1]), argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly);
+    run(fixtures, argv[2], argv[3], iterations, argc >= 6 ? argv[5] : "baseline", gpuTime, pollUs, stageTime, computeOnly, serial);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

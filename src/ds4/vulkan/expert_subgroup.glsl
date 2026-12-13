@@ -20,10 +20,10 @@ void main() {
     if (operation == 0) {
         vec4 v = vec4(0);
         if (lane < 8) {
-            uint j = p.src + group * 32 + lane * 4;
+            uint j = inputBase() + group * 32 + lane * 4;
             v = uintBitsToFloat(uvec4(data[j], data[j+1], data[j+2], data[j+3]));
         }
-        quantize32(v, p.dst, p.cols, group);
+        quantize32(v, outputBase(), p.cols, group);
         return;
     }
 
@@ -36,13 +36,13 @@ void main() {
             uint g = work / laneParts, part = work % laneParts;
             uint matrixGroup = row * (p.cols / 32) + g;
             uint offset = base + (g / 8) * bytes;
-            gate += dot32(p.matrix + offset, g % 8, g * 32, p.matrix, matrixGroup, part);
-            if (operation != 1) up += dot32(p.up + offset, g % 8, g * 32, p.up, matrixGroup, part);
+            gate += dot32(gateBase() + offset, g % 8, g * 32, gateBase(), matrixGroup, part);
+            if (operation != 1) up += dot32(upBase() + offset, g % 8, g * 32, upBase(), matrixGroup, part);
         }
         float result = subgroupAdd(gate);
         if (operation != 1) result = swiglu(result, subgroupAdd(up));
         if (lane == 0) {
-            data[p.dst + row] = floatBitsToUint(result);
+            data[outputBase() + row] = floatBitsToUint(result);
             if (operation == 4) hiddenTile[slot] = result;
         }
     }
@@ -56,7 +56,7 @@ void main() {
                 uint j = lane * 4;
                 v = vec4(hiddenTile[j], hiddenTile[j+1], hiddenTile[j+2], hiddenTile[j+3]);
             }
-            quantize32(v, p.quantDst, p.hiddenWidth, group);
+            quantize32(v, hiddenQuantBase(), p.hiddenWidth, group);
         }
     }
 }

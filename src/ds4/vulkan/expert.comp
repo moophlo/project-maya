@@ -42,8 +42,19 @@ layout(set=0, binding=2, std430) buffer Scratch { uint data[]; };
 layout(push_constant) uniform Params {
     uint cols, format, matrix, src, dst, up;
     float limit;
-    uint quantDst, hiddenWidth, weightGroups;
+    uint quantDst, hiddenWidth, weightGroups, weightStride, srcStride, dstStride;
 } p;
+#ifdef MAYA_SUBGROUP
+layout(constant_id = 8) const bool routedGrid = false;
+#else
+const bool routedGrid = false;
+#endif
+uint expertIndex() { return routedGrid ? gl_WorkGroupID.y : 0; }
+uint inputBase() { return p.src + expertIndex() * p.srcStride; }
+uint outputBase() { return p.dst + expertIndex() * p.dstStride; }
+uint hiddenQuantBase() { return p.quantDst + expertIndex() * p.dstStride; }
+uint gateBase() { return p.matrix + expertIndex() * p.weightStride; }
+uint upBase() { return p.up + expertIndex() * p.weightStride; }
 shared float values[32];
 shared float upValues[32];
 uint weightFormat() { return staticFormat != 0 ? staticFormat : p.format; }
@@ -160,7 +171,7 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
             } else {
                 codes = signedCodes(grids[2 * index + word], signs >> (4 * word), delta);
             }
-            uint activation = data[p.src + x / 4 + octet * 2 + word];
+            uint activation = data[inputBase() + x / 4 + octet * 2 + word];
             halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);
         }
 #else
@@ -169,14 +180,14 @@ float dot32(uint block, uint group, uint x, uint matrix, uint matrixGroup, uint 
             int value = bitfieldExtract(int(packed), int(j % 4) * 8, 8);
             int code = weightFormat() == 29 ? 8 * value + delta :
                        ((signs & (1u << j)) == 0 ? value : -value);
-            halves[octet / 2] += code * int(data[p.src + x + octet * 8 + j]);
+            halves[octet / 2] += code * int(data[inputBase() + x + octet * 8 + j]);
         }
 #endif
     }
     int sum = halves[0] * int(2 * (scales & 15) + 1) +
               halves[1] * int(2 * (scales >> 4) + 1);
     float d = unpackHalf2x16(scaleBits).x * 0.125;
-    return float(sum) * (d * uintBitsToFloat(data[p.src + p.cols + x / 32]));
+    return float(sum) * (d * uintBitsToFloat(data[inputBase() + p.cols + x / 32]));
 }
 
 #ifdef MAYA_SUBGROUP
@@ -188,7 +199,7 @@ void main() {
     uint i = row * 32 + lane;
 
     if (operation == 0) {
-        float v = uintBitsToFloat(data[p.src + i]);
+        float v = uintBitsToFloat(data[inputBase() + i]);
         values[lane] = abs(v);
         barrier();
         for (uint step = 16; step != 0; step /= 2) {
@@ -202,21 +213,21 @@ void main() {
         barrier();
         if (lane < 8) {
             uint j = 4 * lane;
-            data[p.dst + 8 * row + lane] = quantBytes[j] | (quantBytes[j+1] << 8) |
+            data[outputBase() + 8 * row + lane] = quantBytes[j] | (quantBytes[j+1] << 8) |
                                            (quantBytes[j+2] << 16) | (quantBytes[j+3] << 24);
         }
 #else
-        data[p.dst + i] = q;
+        data[outputBase() + i] = q;
 #endif
-        if (lane == 0) data[p.dst + p.cols + row] = floatBitsToUint(d);
+        if (lane == 0) data[outputBase() + p.cols + row] = floatBitsToUint(d);
     } else if (operation == 1 || operation == 3) {
         uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);
         uint rowOffset = row * (p.cols / 256) * bytes;
         precise float sum = 0.0, upSum = 0.0;
         for (uint g = lane; g < p.cols / 32; g += 32) {
             uint offset = rowOffset + (g / 8) * bytes;
-            sum += dot32(p.matrix + offset, g % 8, g * 32, 0, 0, 0);
-            if (operation == 3) upSum += dot32(p.up + offset, g % 8, g * 32, 0, 0, 0);
+            sum += dot32(gateBase() + offset, g % 8, g * 32, 0, 0, 0);
+            if (operation == 3) upSum += dot32(upBase() + offset, g % 8, g * 32, 0, 0, 0);
         }
         values[lane] = sum;
         if (operation == 3) upValues[lane] = upSum;
@@ -230,10 +241,10 @@ void main() {
         }
         if (lane == 0) {
             float result = operation == 3 ? swiglu(values[0], upValues[0]) : values[0];
-            data[p.dst + row] = floatBitsToUint(result);
+            data[outputBase() + row] = floatBitsToUint(result);
         }
     } else {
-        data[p.dst + i] = floatBitsToUint(swiglu(uintBitsToFloat(data[p.src + i]), uintBitsToFloat(data[p.up + i])));
+        data[outputBase() + i] = floatBitsToUint(swiglu(uintBitsToFloat(data[inputBase() + i]), uintBitsToFloat(data[upBase() + i])));
     }
 }
 #endif

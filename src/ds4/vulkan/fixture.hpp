@@ -52,6 +52,18 @@ struct Fixture {
         for (float v : input) require(std::isfinite(v), "nonfinite input");
     }
 };
+inline void append_expert(std::vector<Fixture>& fixtures, const fs::path& dir) {
+    require(fixtures.size() < 8, "at most eight resident experts");
+    fixtures.emplace_back(dir);
+    const auto& first = fixtures.front();
+    const auto& f = fixtures.back();
+    require(f.dim == first.dim && f.ff == first.ff && f.gate_type == first.gate_type &&
+            f.down_type == first.down_type && f.limit == first.limit && f.input == first.input,
+            "routed experts must share shape, formats, clamp and token input");
+}
+inline std::string expert_output(const fs::path& path, size_t i) {
+    return i ? path.string() + "." + std::to_string(i) : path.string();
+}
 inline void save(const fs::path& path, const float* data, unsigned n) {
     std::ofstream out(path, std::ios::binary);
     require(bool(out.write(reinterpret_cast<const char*>(data), n * sizeof(float))), "write: " + path.string());
