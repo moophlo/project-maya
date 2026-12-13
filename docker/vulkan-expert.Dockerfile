@@ -10,9 +10,8 @@ FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3 libvulkan1 mesa-vulkan-drivers && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/src/ds4/vulkan/maya-ds4-* /usr/local/bin/
-COPY --from=build /build/src/ds4/vulkan/expert.spv /opt/maya/expert.spv
+COPY --from=build /build/src/ds4/vulkan/*.spv /opt/maya/
 COPY tools/ds4/vulkan_expert.py /opt/maya/
 COPY LICENSE /opt/maya/licenses/Maya
 COPY third_party/ggml/LICENSE /opt/maya/licenses/ggml
 ENTRYPOINT ["maya-ds4-vulkan-expert"]
-

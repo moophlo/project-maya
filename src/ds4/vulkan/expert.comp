@@ -1,4 +1,25 @@
 #version 450
+#ifdef MAYA_PACKED_DOT
+#extension GL_EXT_spirv_intrinsics : require
+// OpSDotKHR, PackedVectorFormat4x8BitKHR. Works with the Vulkan SDK in Ubuntu 24.04.
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6018, 6019], id = 4450)
+int dotI8x4(int a, int b, spirv_literal int packedFormat);
+shared uint quantBytes[32];
+
+uint signedCodes(uint grid, uint signs, int delta) {
+    if (delta != 0) {
+        // IQ1 grid bytes are signed {-1,0,1}. Bias each lane around 128 before
+        // applying the delta so neither addition nor subtraction crosses bytes.
+        uint biased = ((grid << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
+        uint adjusted = delta > 0 ? biased + 0x01010101u : biased - 0x01010101u;
+        return adjusted ^ 0x80808080u;
+    }
+    // IQ2 magnitudes are strictly positive. Negating the selected bytes
+    // independently therefore cannot carry into their neighbours.
+    uint flip = (((signs & 15u) * 0x10204080u) & 0x80808080u) >> 7;
+    return (grid ^ (flip * 255u)) + flip;
+}
+#endif
 // One specialization per operation. Scratch offsets are in 32-bit words,
 // matrix offsets in bytes. No subgroup size or optional numeric type required.
 layout(local_size_x = 32) in;
@@ -61,6 +82,13 @@ float dot32(uint block, uint group, uint x) {
             index = 256 + (code & 511);
             signs = withParity(code >> 9);
         }
+#ifdef MAYA_PACKED_DOT
+        for (uint word = 0; word < 2; ++word) {
+            uint codes = signedCodes(grids[2 * index + word], signs >> (4 * word), delta);
+            uint activation = data[p.src + x / 4 + octet * 2 + word];
+            halves[octet / 2] += dotI8x4(int(codes), int(activation), 0);
+        }
+#else
         for (uint j = 0; j < 8; ++j) {
             uint packed = grids[2 * index + j / 4];
             int value = bitfieldExtract(int(packed), int(j % 4) * 8, 8);
@@ -68,6 +96,7 @@ float dot32(uint block, uint group, uint x) {
                        ((signs & (1u << j)) == 0 ? value : -value);
             halves[octet / 2] += code * int(data[p.src + x + octet * 8 + j]);
         }
+#endif
     }
     int sum = halves[0] * int(2 * (scales & 15) + 1) +
               halves[1] * int(2 * (scales >> 4) + 1);
@@ -89,7 +118,18 @@ void main() {
             barrier();
         }
         float d = values[0] / 127.0;
-        data[p.dst + i] = uint(d == 0.0 ? 0 : int(roundEven(v / d)));
+        uint q = uint(d == 0.0 ? 0 : int(roundEven(v / d)));
+#ifdef MAYA_PACKED_DOT
+        quantBytes[lane] = q & 255u;
+        barrier();
+        if (lane < 8) {
+            uint j = 4 * lane;
+            data[p.dst + 8 * row + lane] = quantBytes[j] | (quantBytes[j+1] << 8) |
+                                           (quantBytes[j+2] << 16) | (quantBytes[j+3] << 24);
+        }
+#else
+        data[p.dst + i] = q;
+#endif
         if (lane == 0) data[p.dst + p.cols + row] = floatBitsToUint(d);
     } else if (operation == 1 || operation == 3) {
         uint bytes = weightFormat() == 29 ? 56 : (weightFormat() == 16 ? 66 : 74);

@@ -73,7 +73,24 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     require(family < families.size(), "compute queue unavailable");
     float priority = 1.f;
     vk::DeviceQueueCreateInfo qinfo({}, family, 1, &priority);
-    auto dev = gpu.createDeviceUnique({{}, 1, &qinfo});
+    const bool packedDot = variant == "packed";
+    vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures;
+    vk::DeviceCreateInfo deviceInfo({}, 1, &qinfo);
+    const char* dotExtension = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
+    if (packedDot) {
+        const auto extensions = gpu.enumerateDeviceExtensionProperties();
+        require(std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) {
+            return std::strcmp(extension.extensionName, dotExtension) == 0;
+        }), "packed mode needs VK_KHR_shader_integer_dot_product");
+        auto available = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR>();
+        require(available.get<vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR>().shaderIntegerDotProduct,
+                "shaderIntegerDotProduct unavailable");
+        dotFeatures.shaderIntegerDotProduct = true;
+        deviceInfo.pNext = &dotFeatures;
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = &dotExtension;
+    }
+    auto dev = gpu.createDeviceUnique(deviceInfo);
     auto queue = dev->getQueue(family, 0);
 
     Buffer weights(*dev, gpu, f.weights.size());
@@ -97,7 +114,8 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
     auto descLayout = dev->createDescriptorSetLayoutUnique({{}, bindings});
     vk::PushConstantRange constants(stage, 0, sizeof(Params));
     auto layout = dev->createPipelineLayoutUnique({{}, *descLayout, constants});
-    const fs::path shader = MAYA_EXPERT_SPV;
+    fs::path shader = MAYA_EXPERT_SPV;
+    if (packedDot) shader.replace_filename("expert-packed.spv");
     const auto code = load<U32>(shader, fs::file_size(shader) / 4);
     auto module = dev->createShaderModuleUnique({{}, code.size() * 4, code.data()});
     auto pipeline = [&](U32 operation, U32 format) {
@@ -108,7 +126,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
         vk::PipelineShaderStageCreateInfo shaderStage({}, stage, *module, "main", &spec);
         return dev->createComputePipelineUnique({}, {{}, shaderStage, *layout}).value;
     };
-    const bool fused = variant == "fused";
+    const bool fused = packedDot || variant == "fused";
     const bool specialize = fused || variant == "specialized";
     require(specialize || variant == "baseline", "unknown expert variant: " + variant);
     auto quant = pipeline(0, 0);
@@ -190,7 +208,7 @@ void run(const Fixture& f, const fs::path& output, const std::string& selector, 
 int main(int argc, char** argv) try {
     require(argc >= 5 && argc <= 7,
             "usage: maya-ds4-vulkan-expert FIXTURE OUTPUT PCI-ADDRESS|software ITERATIONS "
-            "[baseline|specialized|fused] [--gpu-time]");
+            "[baseline|specialized|fused|packed] [--gpu-time]");
     const int iterations = std::stoi(argv[4]);
     require(iterations >= 1 && iterations <= 1000, "iterations must be in [1,1000]");
     require(argc != 7 || std::string(argv[6]) == "--gpu-time", "expected --gpu-time");
