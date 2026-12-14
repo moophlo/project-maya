@@ -692,11 +692,34 @@ void test_sidecar(const std::string& dir, const char* builder, Model& m) {
     ++stale[0].off[2];
     ExpertStore other;
     EXPECT(other.init(c, stale, m.files, err, &ranked) && !other.sidecar());
+    const auto tail_tool = fs::path(builder).parent_path() / "expert_sidecar_tail.py";
+    const std::string tail = tmp + "/tails.bin";
+    const pid_t build_tail = fork();
+    if (build_tail == 0) {
+        execlp("python3", "python3", tail_tool.c_str(), side.c_str(), tail.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    EXPECT(build_tail > 0 && waitpid(build_tail, &status, 0) == build_tail && status == 0);
+    auto two = c;
+    two.readers = 4;
+    two.before_read = {};
+    two.tail_path = side; // full sidecar has the wrong magic
+    ExpertStore wrong;
+    EXPECT(wrong.init(two, g, m.files, err, &ranked) && !wrong.striped() && wrong.sidecar());
+    two.tail_path = tail;
+    ExpertStore dual;
+    EXPECT(dual.init(two, g, m.files, err, &ranked) && dual.striped());
+    ask(dual, m, 0, {0, 1, 2});
+    ask(dual, m, 1, {0, 1, 2}); // contains a matrix spanning the split
+    EXPECT(dual.counts().failed == 0 && dual.counts().direct_bytes > 0);
+    EXPECT(chmod(tail.c_str(), 0600) == 0 && truncate(tail.c_str(), 65536) == 0);
+    ask(dual, m, 0, {3, 4, 5}); // missing halves must come from the main sidecar
     // Simulate storage failure after opening a valid sidecar. The missing
     // record must be reconstructed from the original shard in the packed slot.
     EXPECT(chmod(side.c_str(), 0600) == 0 && truncate(side.c_str(), 65536) == 0);
     ask(st, m, 2, {0, 1});
-    EXPECT(st.counts().failed == 0);
+    ask(dual, m, 2, {3, 4, 5}); // both disjoint slices reconstructed from GGUF
+    EXPECT(st.counts().failed == 0 && dual.counts().failed == 0);
     ExpertStore truncated;
     EXPECT(truncated.init(c, g, m.files, err, &ranked) && !truncated.sidecar());
     fs::remove_all(tmp);

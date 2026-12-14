@@ -83,6 +83,7 @@ public:
         // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
         // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
         bool unbuffered = false;
+        std::string tail_path;     // optional sparse second halves, on another SSD
         std::string sidecar_path;  // optional, created by tools/ds4/expert_sidecar.py
         std::function<uint64_t()> ram_avail;   // the RAM this process can still get (null or ~0: unknown)
         std::function<void(const ReadNote&)> before_read;   // (tests) called by a reader before each read
@@ -124,6 +125,7 @@ public:
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
         for (const auto& c : chunks_) os::anon_free(c.base, c.bytes);
+        os::close_fd(tail_direct_);
         os::close_fd(side_direct_);
         os::close_fd(side_buf_);
     }
@@ -181,6 +183,7 @@ public:
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
+    bool striped() const { return tail_direct_ != os::kBadFd; }
     bool sidecar() const { return side_buf_ != os::kBadFd; }
     bool compact() const { return classes_.size() > 1; }
     size_t allocated_bytes() const {
@@ -547,9 +550,11 @@ private:
         std::array<size_t, 3> parts{};
     };
     os::fd_t side_buf_ = os::kBadFd, side_direct_ = os::kBadFd;
+    os::fd_t tail_direct_ = os::kBadFd;
+    std::atomic<bool> tail_failed_{false};
     std::vector<Record> records_;
     std::atomic<bool> side_failed_{false};
-    int jobs_per_expert() const { return sidecar() ? 1 : 3; }
+    int jobs_per_expert() const { return striped() ? 2 : sidecar() ? 1 : 3; }
     size_t matrix_offset(int l, int e, int r) const {
         return sidecar() ? records_[l].parts[r] : offsets(l)[r] + lead(l, e, r);
     }
@@ -603,8 +608,22 @@ private:
         }
         side_buf_ = fd;
         side_direct_ = os::open_direct("/proc/self/fd/" + std::to_string(fd));
-        std::fprintf(stderr, "ds4: expert sidecar active: one %s read per expert, %llu bytes\n",
-                     side_direct_ == os::kBadFd ? "buffered" : "O_DIRECT", (unsigned long long) end);
+        if (!cfg_.tail_path.empty()) {
+            const auto tail = os::open_par(cfg_.tail_path);
+            if (tail != os::kBadFd) {
+                std::string tail_header = "MAYA-DS4-TAILS 1\n" + header.substr(header.find('\n') + 1);
+                tail_header.resize(header_size, 0);
+                if (os::file_size(tail) == end && os::pread_par(tail, actual.data(), header_size, 0)
+                    && actual == tail_header && side_direct_ != os::kBadFd)
+                    tail_direct_ = os::open_direct("/proc/self/fd/" + std::to_string(tail));
+                os::close_fd(tail);
+            }
+            std::fprintf(stderr, "ds4: expert sidecar second SSD %s\n",
+                         striped() ? "active: two concurrent O_DIRECT reads per expert" : "unavailable: using main file");
+        }
+
+        if (!striped()) std::fprintf(stderr, "ds4: expert sidecar active: one %s read per expert, %llu bytes\n",
+                                     side_direct_ == os::kBadFd ? "buffered" : "O_DIRECT", (unsigned long long) end);
         return true;
 #else
         (void) path;
@@ -776,7 +795,18 @@ private:
             if (sidecar()) {
                 const Record& rec = records_[layer];
                 Job j{s, layer, e, -1, -1, rec.base + e * rec.bytes, rec.bytes, sp.base, guess};
-                (guess ? guess_q_ : demand_q_).push_back(j);
+                auto& q = guess ? guess_q_ : demand_q_;
+                if (striped()) {
+                    // Both files address the same record at the same logical offset.
+                    // Queue disjoint page-aligned spans before waking the reader pool.
+                    j.len = (rec.bytes / (2 * kAlign)) * kAlign;
+                    q.push_back(j);
+                    j.r = -2;
+                    j.dst += j.len;
+                    j.off += j.len;
+                    j.len = rec.bytes - j.len;
+                }
+                q.push_back(j);
             } else {
                 for (int r = 0; r < 3; ++r) {
                     Job j;
@@ -938,6 +968,14 @@ private:
         return ok;
     }
     bool read_record(const Job& j) {
+        if (j.r == -2 && !tail_failed_.load(std::memory_order_relaxed)) {
+            if (os::pread_direct(tail_direct_, j.dst, j.len, j.off)) {
+                counts_.direct_bytes.fetch_add(j.len, std::memory_order_relaxed);
+                return true;
+            }
+            if (!tail_failed_.exchange(true))
+                std::fprintf(stderr, "ds4: second SSD read failed; retrying the main expert sidecar\n");
+        }
         if (!side_failed_.load(std::memory_order_relaxed)) {
             if (side_direct_ != os::kBadFd && os::pread_direct(side_direct_, j.dst, j.len, j.off)) {
                 counts_.direct_bytes.fetch_add(j.len, std::memory_order_relaxed);
@@ -948,10 +986,17 @@ private:
                 std::fprintf(stderr, "ds4: expert sidecar read failed; using original GGUF for subsequent reads\n");
         }
         const Geo& g = geo_[j.layer];
+        const Record& rec = records_[j.layer];
+        const uint64_t begin = j.off - (rec.base + j.e * rec.bytes);
+        // Recreate only this job's slice; its sibling may be writing the
+        // other half concurrently. Padding is zero in the canonical file.
+        std::memset(j.dst, 0, j.len);
         for (int r = 0; r < 3; ++r) {
-            const uint64_t src = g.off[r] + j.e * g.stride[r];
-            if (!os::pread_par(files_.buf[g.file[r]], j.dst + records_[j.layer].parts[r], g.bytes[r], src))
-                return false;
+            const uint64_t lo = std::max<uint64_t>(begin, rec.parts[r]);
+            const uint64_t hi = std::min<uint64_t>(begin + j.len, rec.parts[r] + g.bytes[r]);
+            if (hi <= lo) continue;
+            const uint64_t src = g.off[r] + j.e * g.stride[r] + (lo - rec.parts[r]);
+            if (!os::pread_par(files_.buf[g.file[r]], j.dst + (lo - begin), hi - lo, src)) return false;
         }
         return true;
     }

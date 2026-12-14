@@ -20,7 +20,7 @@ RUN --mount=type=cache,id=maya-routed-build-v1,target=/work/build \
 FROM ${BASE}
 USER root
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers && rm -rf /var/lib/apt/lists/*
-COPY tools/ds4/expert_sidecar.py /opt/maya/tools/expert_sidecar.py
+COPY tools/ds4/expert_sidecar.py tools/ds4/expert_sidecar_tail.py /opt/maya/tools/
 COPY --from=builder /build-products/maya-ds4 /opt/maya/bin/maya-ds4
 COPY --from=builder /build-products/routed-vulkan-check /opt/maya/bin/routed-vulkan-check
 COPY --from=builder /build-products/libmaya-routed-vulkan.so /opt/maya/lib/libmaya-routed-vulkan.so
