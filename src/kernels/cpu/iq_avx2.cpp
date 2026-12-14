@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -459,7 +460,32 @@ struct Sc8Tab {
 };
 constexpr Sc8Tab sc8_3;
 
-template <int NT, bool PD>
+// VEX-encoded AVX-VNNI runs on Intel hybrid cores without AVX-512. Isolate
+// the instruction from the rest of this AVX2 translation unit.
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+inline __m256i iq1m_dpbusd(__m256i acc, __m256i scale, __m256i signed_q8) {
+    __asm__("%{vex%} vpdpbusd {%2, %1, %0|%0, %1, %2}" : "+x"(acc) : "x"(scale), "x"(signed_q8));
+    return acc;
+}
+bool iq1m_vnni256() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("MAYA_DS4_IQ1M_VNNI256");
+        if (!setting || std::strcmp(setting, "1") != 0) return false;
+        unsigned r[4];
+        cpuid0(0, r);
+        if (r[0] < 7) return false;
+        cpuid0(7, r);
+        if (r[0] < 1) return false;
+        __cpuid_count(7, 1, r[0], r[1], r[2], r[3]);
+        if (!(r[0] & (1u << 4))) return false;
+        std::fprintf(stderr, "maya: using AVX-VNNI 256-bit IQ1_M CPU rows\n");
+        return true;
+    }();
+    return enabled;
+}
+#endif
+
+template <int NT, bool PD, bool Vnni = false>
 inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     __m256 accf[NT], deltaf[NT];
     const __m256i ones = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
@@ -473,8 +499,8 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
         const uint16_t dh = (scales[0] >> 12) | ((scales[1] >> 8) & 0x00f0) |
                             ((scales[2] >> 4) & 0x0f00) | (scales[3] & 0xf000);
         const float dx = h2f(dh);
-        __m256i acc16[NT], del16[NT];
-        for (int t = 0; t < NT; ++t) acc16[t] = del16[t] = _mm256_setzero_si256();
+        __m256i acc[NT], delta[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = delta[t] = _mm256_setzero_si256();
         for (int j = 0; j < 4; ++j) {
             const uint8_t* qs = block + 8 * j;
             const uint8_t* qh = block + 32 + 4 * j;
@@ -487,18 +513,30 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
             for (int t = 0; t < NT; ++t) {
                 const __m256i a0 = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * j));
                 const __m256i a1 = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * j + 32));
-                acc16[t] = _mm256_add_epi16(acc16[t], _mm256_add_epi16(
-                    _mm256_maddubs_epi16(scale0, _mm256_sign_epi8(a0, grid0)),
-                    _mm256_maddubs_epi16(scale1, _mm256_sign_epi8(a1, grid1))));
-                del16[t] = _mm256_add_epi16(del16[t], _mm256_add_epi16(
-                    _mm256_maddubs_epi16(scale0, _mm256_sign_epi8(a0, delta0)),
-                    _mm256_maddubs_epi16(scale1, _mm256_sign_epi8(a1, delta1))));
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+                if constexpr (Vnni) {
+                    // Four signed bytes per int32 lane. The AVX2 pair sums
+                    // fit int16 even at the largest IQ1_M scale (15).
+                    acc[t] = iq1m_dpbusd(acc[t], scale0, _mm256_sign_epi8(a0, grid0));
+                    acc[t] = iq1m_dpbusd(acc[t], scale1, _mm256_sign_epi8(a1, grid1));
+                    delta[t] = iq1m_dpbusd(delta[t], scale0, _mm256_sign_epi8(a0, delta0));
+                    delta[t] = iq1m_dpbusd(delta[t], scale1, _mm256_sign_epi8(a1, delta1));
+                } else
+#endif
+                {
+                    acc[t] = _mm256_add_epi16(acc[t], _mm256_add_epi16(
+                        _mm256_maddubs_epi16(scale0, _mm256_sign_epi8(a0, grid0)),
+                        _mm256_maddubs_epi16(scale1, _mm256_sign_epi8(a1, grid1))));
+                    delta[t] = _mm256_add_epi16(delta[t], _mm256_add_epi16(
+                        _mm256_maddubs_epi16(scale0, _mm256_sign_epi8(a0, delta0)),
+                        _mm256_maddubs_epi16(scale1, _mm256_sign_epi8(a1, delta1))));
+                }
             }
         }
         for (int t = 0; t < NT; ++t) {
             const __m256 d = _mm256_set1_ps(dx * y[t][i].d);
-            accf[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_madd_epi16(acc16[t], ones16)), accf[t]);
-            deltaf[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_madd_epi16(del16[t], ones16)), deltaf[t]);
+            accf[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(Vnni ? acc[t] : _mm256_madd_epi16(acc[t], ones16)), accf[t]);
+            deltaf[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(Vnni ? delta[t] : _mm256_madd_epi16(delta[t], ones16)), deltaf[t]);
         }
     }
     // This TU disables contraction; explicit fusion preserves ggml's rounding for subnormal accumulators too.
@@ -516,6 +554,9 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
 template <int TY, int NT>
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res, bool pd) {
     if constexpr (TY == 29) {   // (pd: iq1m_pdep(), read once a loop by the caller - review r2 S3)
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+        if (pd && iq1m_vnni256()) return row_dot_iq1m<NT, true, true>(row, nblocks, y, res);
+#endif
         if (pd) row_dot_iq1m<NT, true>(row, nblocks, y, res);
         else row_dot_iq1m<NT, false>(row, nblocks, y, res);
     }
