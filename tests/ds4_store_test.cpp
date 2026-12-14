@@ -581,6 +581,60 @@ void test_put(const Model& m) {
     }
 }
 
+void test_compact(Model& m) {
+    auto original = m.geo;
+    m.geo.resize(3);
+    // Two layers share a slot size but place their matrices at different offsets.
+    m.geo[1].bytes[0] = 100;
+    m.geo[2].bytes[1] = 100;
+    const size_t big = ExpertStore::slot_layout({m.geo[0]});
+    const size_t small = ExpertStore::slot_layout({m.geo[1]});
+    EXPECT(small < big && small == ExpertStore::slot_layout({m.geo[2]}));
+    ExpertStore::Cfg c;
+    c.chunk_slots = 2;
+    c.budget = 2 * big + 3 * small;
+    uint64_t avail = 1ull << 40;
+    c.ram_avail = [&] { return avail; };
+    std::vector<std::pair<int, int>> hot = {{0,0},{1,0},{0,1},{2,0},{2,1}};
+    ExpertStore store;
+    std::string err;
+    if (!store.init(c, m.geo, m.files, err, &hot)) { EXPECT(false); m.geo = original; return; }
+    EXPECT(store.compact() && store.slots_max() == 5);
+    EXPECT(store.preload(hot, 0) == 5);
+    EXPECT(store.allocated_bytes() == c.budget);
+    for (auto key : hot) ask(store, m, key.first, {key.second});
+    // Pin the latest small-class chunk while older entries in both classes turn over.
+    int pinned = store.acquire(2, 1);
+    EXPECT(pinned >= 0);
+    ask(store, m, 0, {3,4});
+    ask(store, m, 1, {5,6});
+    if (pinned >= 0) {
+        for (int r = 0; r < 3; ++r) EXPECT(same(m, 2, 1, r, store.mat_of(pinned, r)));
+        avail = 0;
+        EXPECT(store.watch() == 0);
+        store.unpin(pinned);
+    }
+    avail = 0;
+    EXPECT(store.watch() > 0 && store.allocated_bytes() == 0 && store.held() == 0);
+    avail = 1ull << 40;
+    store.watch();
+    ask(store, m, 2, {3,4});
+    EXPECT(store.allocated_bytes() == 2 * small);
+    // A VRAM demotion copies a differently shaped expert into the same class.
+    std::vector<uint8_t> matrices[3];
+    const uint8_t* src[3];
+    for (int r = 0; r < 3; ++r) {
+        auto& g = m.geo[1];
+        matrices[r].resize(g.bytes[r]);
+        for (size_t j = 0; j < g.bytes[r]; ++j)
+            matrices[r][j] = byte_at(g.file[r], g.off[r] + 7*g.stride[r] + j);
+        src[r] = matrices[r].data();
+    }
+    EXPECT(store.put(1, 7, src));
+    ask(store, m, 1, {7});
+    m.geo = original;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -605,6 +659,7 @@ int main(int argc, char** argv) {
     test_shrink(m);
     test_split(m);
     test_put(m);
+    test_compact(m);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

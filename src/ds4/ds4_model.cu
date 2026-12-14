@@ -9090,15 +9090,16 @@ struct Model::Impl {
         }
         auto made = std::make_unique<ExpertStore>();
         std::string err;
-        if (!made->init(c, geo, f, err)) return off(err);
+        const bool compact = store_env("DS4_STORE_COMPACT", 0.0) != 0;
+        if (!made->init(c, geo, f, err, compact ? &hot : nullptr)) return off(err);
         store = std::move(made);
         store_split = store_env("DS4_STORE_SPLIT", 1.0) != 0;
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
-        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts in slots of %.1f MB (%.1f GB; the CPU lane "
+        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts in %s slots (up to %.1f MB each, budget %.1f GB; the CPU lane "
                              "reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
-                     store->slots_max(), sb / 1e6, store->slots_max() * (double) sb / 1e9, lane,
+                     store->slots_max(), store->compact() ? "size-class" : "uniform", sb / 1e6, c.budget / 1e9, lane,
                      c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
@@ -9120,9 +9121,9 @@ struct Model::Impl {
                 if (store->covers(x.first)) list.push_back(x);
             const double t0 = now_ms();
             const size_t n = store->preload(list, 0);
-            std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
+            std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB allocated, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
-                         n, n * (double) sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
+                         n, store->allocated_bytes() / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
                          spare ? ", then the VRAM ones it counts least (DS4_STORE_SPARE)" : "");
         }
         store->watch_every(1000);

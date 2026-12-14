@@ -20,6 +20,7 @@
 #include "ds4_os.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -120,7 +121,7 @@ public:
         }
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
-        for (const auto& c : chunks_) os::anon_free(c.first, c.second);
+        for (const auto& c : chunks_) os::anon_free(c.base, c.bytes);
     }
 
     /// a slot's bytes for these layers, and where matrix r's region starts in it (tr): each region holds the aligned
@@ -137,7 +138,8 @@ public:
         return off;
     }
 
-    bool init(const Cfg& c, const std::vector<Geo>& geo, const Files& files, std::string& err) {
+    bool init(const Cfg& c, const std::vector<Geo>& geo, const Files& files, std::string& err,
+              const std::vector<std::pair<int, int>>* ranked = nullptr) {
         cfg_ = c;
         geo_ = geo;
         files_ = files;
@@ -147,12 +149,12 @@ public:
                     err = "the RAM store: a layer's expert matrix in no file";
                     return false;
                 }
-        slot_bytes_ = slot_layout(geo_, tr_);
+        slot_bytes_ = slot_layout(geo_, uniform_offsets_.data());
         if (slot_bytes_ == 0) {
             err = "the RAM store: no layer of experts to hold";
             return false;
         }
-        nmax_ = cfg_.budget / slot_bytes_;
+        plan_classes(ranked);
         if (nmax_ == 0) {
             err = "the RAM store: its size holds no expert";
             return false;
@@ -173,6 +175,11 @@ public:
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
+    bool compact() const { return classes_.size() > 1; }
+    size_t allocated_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return allocated_bytes_;
+    }
     size_t slots_max() const { return nmax_; }
     size_t slots_now() const {   // (allocated)
         std::lock_guard<std::mutex> lk(mu_);
@@ -180,7 +187,9 @@ public:
     }
     size_t held() const {   // (slots holding an expert, or reading one)
         std::lock_guard<std::mutex> lk(mu_);
-        return nalloc_ - free_.size();
+        size_t held = nalloc_;
+        for (const auto& c : classes_) held -= c.free.size();
+        return held;
     }
     const Counts& counts() const { return counts_; }
     bool covers(int layer) const { return layer >= 0 && layer < (int) geo_.size() && geo_[(size_t) layer].n_exp > 0; }
@@ -227,7 +236,7 @@ public:
                 continue;
             }
             counts_.misses.fetch_add(1, std::memory_order_relaxed);
-            s = take_slot(true);
+            s = take_slot(layer, true);
             if (s < 0) {
                 counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -291,7 +300,7 @@ public:
     /// expert i's matrix r in its slot (kHit), else null (read it in place)
     const uint8_t* mat(const Hold& h, int i, int r) const {
         if (h.st[(size_t) i] != kHit) return nullptr;
-        return slots_[(size_t) h.slot[(size_t) i]].base + tr_[r] + lead(h.layer, h.e[(size_t) i], r);
+        return slots_[(size_t) h.slot[(size_t) i]].base + offsets(h.layer)[r] + lead(h.layer, h.e[(size_t) i], r);
     }
     void release(Hold& h) {
         if (!covers(h.layer)) return;
@@ -310,7 +319,7 @@ public:
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-        const int s = take_slot(true);
+        const int s = take_slot(layer, true);
         if (s < 0) return false;
         fill(s, layer, e, true, 0, false);
         counts_.guesses.fetch_add(1, std::memory_order_relaxed);
@@ -365,8 +374,11 @@ public:
                 const int layer = list[k].first, e = list[k].second;
                 if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
                 if (where_[(size_t) layer][(size_t) e] >= 0) continue;
-                const int s = take_slot(false);
-                if (s < 0) break;
+                const int s = take_slot(layer, false);
+                if (s < 0) {
+                    if (compact()) continue; // another size class can still have free slots
+                    break;
+                }
                 fill(s, layer, e, false, 0, true);
                 mine.push_back(s);
             }
@@ -400,7 +412,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-            s = take_slot(true);
+            s = take_slot(layer, true);
             if (s < 0) return false;
             Slot& sp = slots_[(size_t) s];   // (loading, pinned: nothing takes it while the copy runs)
             sp.layer = layer;
@@ -414,7 +426,7 @@ public:
             link_back(s);
         }
         const Geo& g = geo_[(size_t) layer];
-        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + tr_[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
+        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + offsets(layer)[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
         {
             std::lock_guard<std::mutex> lk(mu_);
             Slot& sp = slots_[(size_t) s];
@@ -451,7 +463,7 @@ public:
     }
     const uint8_t* mat_of(int s, int r) const {
         const Slot& sp = slots_[(size_t) s];
-        return sp.base + tr_[r] + lead(sp.layer, sp.e, r);
+        return sp.base + offsets(sp.layer)[r] + lead(sp.layer, sp.e, r);
     }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -477,15 +489,17 @@ public:
         size_t gave = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            for (int s = head_; s >= 0;) {   // (the reads that landed: a failed one's slot back)
-                const int nx = slots_[(size_t) s].next;
-                settle(s);
-                s = nx;
+            for (auto& c : classes_) {
+                for (int s = c.head; s >= 0;) {
+                    const int next = slots_[(size_t) s].next;
+                    settle(s);
+                    s = next;
+                }
             }
             if (av == ~uint64_t{0}) return 0;
             const size_t cb = chunk_slots_ * slot_bytes_;
             if (av < cfg_.floor) {
-                gave = shrink((size_t) ((cfg_.floor - av + cb - 1) / cb), to_free);
+                gave = shrink(cfg_.floor - av, to_free);
                 grow_ok_ = false;
             } else {
                 grow_ok_ = av >= (uint64_t) cfg_.grow_room + cb;
@@ -511,7 +525,75 @@ public:
 
 private:
     static constexpr uint8_t kFree = 0, kLoading = 1, kReady = 2;
+    struct SizeClass {
+        size_t bytes = 0, target = 0, allocated = 0;
+        std::vector<int> free;
+        int head = -1, tail = -1;
+    };
+    struct Chunk { uint8_t* base; size_t bytes, slots, class_id; };
+    size_t class_id(int layer) const { return compact() ? layer_class_[layer] : 0; }
+    const std::array<size_t, 3>& offsets(int layer) const {
+        return compact() ? layer_offsets_[layer] : uniform_offsets_;
+    }
+    // Reserve slots for the highest-ranked experts that fit the byte budget.
+    // Each class uses whole slots with its own LRU/LFU victims. At least one slot
+    // per class keeps a previously unseen format usable for streaming.
+    void plan_classes(const std::vector<std::pair<int, int>>* ranked) {
+        auto uniform = [&] {
+            nmax_ = cfg_.budget / slot_bytes_;
+            classes_.assign(1, SizeClass{slot_bytes_, nmax_, 0, {}});
+        };
+        if (!ranked) { uniform(); return; }
+        layer_class_.resize(geo_.size());
+        layer_offsets_.resize(geo_.size());
+        std::vector<size_t> population;
+        std::vector<std::vector<bool>> counted(geo_.size());
+        size_t remaining = cfg_.budget;
+        for (size_t l = 0; l < geo_.size(); ++l) {
+            if (geo_[l].n_exp <= 0) continue;
+            const size_t bytes = slot_layout({geo_[l]}, layer_offsets_[l].data());
+            size_t id = 0;
+            while (id < classes_.size() && classes_[id].bytes != bytes) ++id;
+            if (id == classes_.size()) {
+                if (bytes > remaining) { uniform(); return; }
+                remaining -= bytes;
+                classes_.push_back(SizeClass{bytes, 1, 0, {}});
+                population.push_back(0);
+            }
+            layer_class_[l] = id;
+            counted[l].resize(geo_[l].n_exp);
+            population[id] += geo_[l].n_exp;
+        }
+        if (classes_.size() < 2) { uniform(); return; }
+        std::vector<size_t> seen(classes_.size());
+        for (const auto& item : *ranked) {
+            int l = item.first, e = item.second;
+            if (!covers(l) || e < 0 || e >= geo_[l].n_exp || counted[l][e]) continue;
+            counted[l][e] = true;
+            const size_t id = layer_class_[l];
+            auto& c = classes_[id];
+            if (++seen[id] > c.target && c.bytes <= remaining) {
+                ++c.target;
+                remaining -= c.bytes;
+            }
+        }
+        // With a partial or empty profile, distribute remaining slots fairly.
+        bool added;
+        do {
+            added = false;
+            for (size_t id = 0; id < classes_.size(); ++id) {
+                auto& c = classes_[id];
+                if (c.target < population[id] && c.bytes <= remaining) {
+                    ++c.target;
+                    remaining -= c.bytes;
+                    added = true;
+                }
+            }
+        } while (added);
+        for (const auto& c : classes_) nmax_ += c.target;
+    }
     struct Slot {
+        size_t class_id = 0;
         uint8_t* base = nullptr;            // (page-aligned; null: its chunk is not allocated)
         int layer = -1, e = -1, pin = 0;
         uint8_t state = kFree;              // (mu_)
@@ -529,26 +611,29 @@ private:
 
     void link_back(int s) {
         Slot& sp = slots_[(size_t) s];
-        sp.prev = tail_;
+        auto& c = classes_[sp.class_id];
+        sp.prev = c.tail;
         sp.next = -1;
-        if (tail_ >= 0) slots_[(size_t) tail_].next = s;
-        else head_ = s;
-        tail_ = s;
+        if (c.tail >= 0) slots_[(size_t) c.tail].next = s;
+        else c.head = s;
+        c.tail = s;
     }
     void link_front(int s) {
         Slot& sp = slots_[(size_t) s];
-        sp.next = head_;
+        auto& c = classes_[sp.class_id];
+        sp.next = c.head;
         sp.prev = -1;
-        if (head_ >= 0) slots_[(size_t) head_].prev = s;
-        else tail_ = s;
-        head_ = s;
+        if (c.head >= 0) slots_[(size_t) c.head].prev = s;
+        else c.tail = s;
+        c.head = s;
     }
     void unlink(int s) {
         Slot& sp = slots_[(size_t) s];
+        auto& c = classes_[sp.class_id];
         if (sp.prev >= 0) slots_[(size_t) sp.prev].next = sp.next;
-        else if (head_ == s) head_ = sp.next;
+        else if (c.head == s) c.head = sp.next;
         if (sp.next >= 0) slots_[(size_t) sp.next].prev = sp.prev;
-        else if (tail_ == s) tail_ = sp.prev;
+        else if (c.tail == s) c.tail = sp.prev;
         sp.prev = sp.next = -1;
     }
     void ask(int layer, int e) {   // (lfu's heat)
@@ -566,7 +651,7 @@ private:
         sp.pin = 0;
         sp.guess = false;
         sp.state = kFree;
-        free_.push_back(s);
+        classes_[sp.class_id].free.push_back(s);
     }
     // a slot whose reads have all landed: read (whole) or empty again (a read failed)
     void settle(int s) {
@@ -621,7 +706,7 @@ private:
                 j.file = g.file[r];
                 j.off = g.off[r] + (uint64_t) e * g.stride[r];
                 j.len = g.bytes[r];
-                j.dst = sp.base + tr_[r];
+                j.dst = sp.base + offsets(layer)[r];
                 j.guess = guess;
                 (guess ? guess_q_ : demand_q_).push_back(j);
             }
@@ -630,9 +715,10 @@ private:
         counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
     }
     // a chunk more, while the budget and the free RAM allow (mu_ held)
-    bool grow() {
-        if (!grow_ok_ || nalloc_ >= nmax_) return false;
-        const size_t n = std::min(chunk_slots_, nmax_ - nalloc_), bytes = n * slot_bytes_;
+    bool grow(size_t id) {
+        auto& c = classes_[id];
+        if (!grow_ok_ || c.allocated >= c.target) return false;
+        const size_t n = std::min(chunk_slots_, c.target - c.allocated), bytes = n * c.bytes;
         const uint64_t av = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
         if (av != ~uint64_t{0} && av < (uint64_t) bytes + cfg_.grow_room) {
             grow_ok_ = false;   // (until watch() sees the room)
@@ -643,25 +729,28 @@ private:
             grow_ok_ = false;
             return false;
         }
-        chunks_.push_back({p, bytes});
+        chunks_.push_back({p, bytes, n, id});
+        allocated_bytes_ += bytes;
+        c.allocated += n;
         for (size_t i = n; i-- > 0;) {   // (the lowest first out of free_)
-            slots_[nalloc_ + i].base = p + i * slot_bytes_;
-            free_.push_back((int) (nalloc_ + i));
+            slots_[nalloc_ + i].base = p + i * c.bytes;
+            slots_[nalloc_ + i].class_id = id;
+            c.free.push_back((int) (nalloc_ + i));
         }
         nalloc_ += n;
         return true;
     }
     // the slot to give up: the oldest unpinned read one (lru), or of those the lowest heat, the oldest of equals (lfu).
     // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
-    int victim() {
+    int victim(size_t id) {
         int best = -1;
         float bh = 0.0f;
-        for (int s = head_; s >= 0;) {
+        for (int s = classes_[id].head; s >= 0;) {
             Slot& sp = slots_[(size_t) s];
             const int nx = sp.next;
             if (sp.state == kLoading) {
                 settle(s);
-                if (!free_.empty()) return -1;
+                if (!classes_[id].free.empty()) return -1;
             }
             if (sp.state == kReady && sp.pin == 0) {
                 if (cfg_.policy == kLru) return s;
@@ -676,26 +765,29 @@ private:
         return best;
     }
     // a slot for a new expert: a free one, a new chunk's, or (evict) one given up (mu_ held); -1: none
-    int take_slot(bool evict) {
-        if (free_.empty()) grow();
-        if (free_.empty() && evict) {
-            const int v = victim();
+    int take_slot(int layer, bool evict) {
+        size_t id = class_id(layer);
+        auto& free = classes_[id].free;
+        if (free.empty()) grow(id);
+        if (free.empty() && evict) {
+            const int v = victim(id);
             if (v >= 0) {
                 if (slots_[(size_t) v].guess) counts_.guess_wasted.fetch_add(1, std::memory_order_relaxed);
                 counts_.evicted.fetch_add(1, std::memory_order_relaxed);
                 drop(v);
             }
         }
-        if (free_.empty()) return -1;
-        const int s = free_.back();
-        free_.pop_back();
+        if (free.empty()) return -1;
+        const int s = free.back();
+        free.pop_back();
         return s;
     }
-    // up to `want` chunks detached from the end (mu_ held); caller frees `to_free` outside mu_
+    // Whole chunks up to the byte deficit detached from the end (mu_ held); caller frees `to_free` outside mu_
     size_t shrink(size_t want, std::vector<std::pair<uint8_t*, size_t>>& to_free) {
-        size_t done = 0;
-        while (done < want && !chunks_.empty()) {
-            const size_t c = chunks_.size() - 1, first = c * chunk_slots_;
+        size_t done = 0, released = 0;
+        while (released < want && !chunks_.empty()) {
+            const auto& chunk = chunks_.back();
+            const size_t first = nalloc_ - chunk.slots;
             bool busy = false;
             for (size_t i = first; i < nalloc_ && !busy; ++i) {
                 settle((int) i);
@@ -707,9 +799,13 @@ private:
                     counts_.evicted.fetch_add(1, std::memory_order_relaxed);
                     drop((int) i);
                 }
-            free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return (size_t) s >= first; }), free_.end());
+            auto& c = classes_[chunk.class_id];
+            c.free.erase(std::remove_if(c.free.begin(), c.free.end(), [&](int s) { return (size_t) s >= first; }), c.free.end());
             for (size_t i = first; i < nalloc_; ++i) slots_[i].base = nullptr;
-            to_free.push_back(chunks_[c]);
+            to_free.emplace_back(chunk.base, chunk.bytes);
+            c.allocated -= chunk.slots;
+            allocated_bytes_ -= chunk.bytes;
+            released += compact() ? chunk.bytes : chunk_slots_ * slot_bytes_;
             chunks_.pop_back();
             nalloc_ = first;
             ++done;
@@ -785,15 +881,17 @@ private:
     Cfg cfg_;
     std::vector<Geo> geo_;
     Files files_;
-    size_t tr_[3] = {0, 0, 0};   // matrix r's region in a slot
+    std::array<size_t, 3> uniform_offsets_{};
+    std::vector<std::array<size_t, 3>> layer_offsets_;
+    std::vector<size_t> layer_class_;
+    std::vector<SizeClass> classes_;
+    size_t allocated_bytes_ = 0;
     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, chunk_slots_ = 1;
     std::unique_ptr<Slot[]> slots_;
-    std::vector<std::pair<uint8_t*, size_t>> chunks_;
-    std::vector<int> free_;
+    std::vector<Chunk> chunks_;
     std::vector<std::vector<int>> where_;   // [layer][e]: its slot, -1
     std::vector<std::vector<float>> heat_;
     std::vector<uint64_t> asks_;
-    int head_ = -1, tail_ = -1;
     bool grow_ok_ = true;
     mutable std::mutex mu_;   // (the slots' bookkeeping; before q_mu_ when both)
     std::mutex q_mu_;
