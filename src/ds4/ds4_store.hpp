@@ -31,6 +31,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -82,6 +83,7 @@ public:
         // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
         // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
         bool unbuffered = false;
+        std::string sidecar_path;  // optional, created by tools/ds4/expert_sidecar.py
         std::function<uint64_t()> ram_avail;   // the RAM this process can still get (null or ~0: unknown)
         std::function<void(const ReadNote&)> before_read;   // (tests) called by a reader before each read
     };
@@ -122,6 +124,8 @@ public:
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
         for (const auto& c : chunks_) os::anon_free(c.base, c.bytes);
+        os::close_fd(side_direct_);
+        os::close_fd(side_buf_);
     }
 
     /// a slot's bytes for these layers, and where matrix r's region starts in it (tr): each region holds the aligned
@@ -159,6 +163,8 @@ public:
             err = "the RAM store: its size holds no expert";
             return false;
         }
+        if (!c.sidecar_path.empty() && !open_sidecar(c.sidecar_path))
+            std::fprintf(stderr, "ds4: expert sidecar unavailable or incompatible; using original GGUF reads\n");
         chunk_slots_ = std::max<size_t>(1, cfg_.chunk_slots);
         no_direct_.reset(new std::atomic<bool>[files_.buf.size() + 1]);
         for (size_t i = 0; i <= files_.buf.size(); ++i) no_direct_[i].store(false, std::memory_order_relaxed);
@@ -175,6 +181,7 @@ public:
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
+    bool sidecar() const { return side_buf_ != os::kBadFd; }
     bool compact() const { return classes_.size() > 1; }
     size_t allocated_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -300,7 +307,7 @@ public:
     /// expert i's matrix r in its slot (kHit), else null (read it in place)
     const uint8_t* mat(const Hold& h, int i, int r) const {
         if (h.st[(size_t) i] != kHit) return nullptr;
-        return slots_[(size_t) h.slot[(size_t) i]].base + offsets(h.layer)[r] + lead(h.layer, h.e[(size_t) i], r);
+        return slots_[(size_t) h.slot[(size_t) i]].base + matrix_offset(h.layer, h.e[(size_t) i], r);
     }
     void release(Hold& h) {
         if (!covers(h.layer)) return;
@@ -342,7 +349,7 @@ public:
             n.erase(std::remove_if(n.begin(), n.end(),
                                    [&](const std::pair<int, int>& x) {
                                        const Slot& sp = slots_[(size_t) x.first];
-                                       return x.second < 3 || !sp.guess || sp.pin > 0;
+                                       return x.second < jobs_per_expert() || !sp.guess || sp.pin > 0;
                                    }),
                     n.end());
             if (n.empty()) return 0;
@@ -426,7 +433,7 @@ public:
             link_back(s);
         }
         const Geo& g = geo_[(size_t) layer];
-        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + offsets(layer)[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
+        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + matrix_offset(layer, e, r), src[r], (size_t) g.bytes[r]);
         {
             std::lock_guard<std::mutex> lk(mu_);
             Slot& sp = slots_[(size_t) s];
@@ -463,7 +470,7 @@ public:
     }
     const uint8_t* mat_of(int s, int r) const {
         const Slot& sp = slots_[(size_t) s];
-        return sp.base + offsets(sp.layer)[r] + lead(sp.layer, sp.e, r);
+        return sp.base + matrix_offset(sp.layer, sp.e, r);
     }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -534,6 +541,75 @@ private:
     size_t class_id(int layer) const { return compact() ? layer_class_[layer] : 0; }
     const std::array<size_t, 3>& offsets(int layer) const {
         return compact() ? layer_offsets_[layer] : uniform_offsets_;
+    }
+    struct Record {
+        uint64_t base = 0, bytes = 0;
+        std::array<size_t, 3> parts{};
+    };
+    os::fd_t side_buf_ = os::kBadFd, side_direct_ = os::kBadFd;
+    std::vector<Record> records_;
+    std::atomic<bool> side_failed_{false};
+    int jobs_per_expert() const { return sidecar() ? 1 : 3; }
+    size_t matrix_offset(int l, int e, int r) const {
+        return sidecar() ? records_[l].parts[r] : offsets(l)[r] + lead(l, e, r);
+    }
+    bool open_sidecar(const std::string& path) {
+#if defined(__linux__)
+        // Recreate the index from the already-open GGUF handles. A different shard,
+        // geometry, incomplete publication or stale copy falls back to the original store.
+        constexpr uint64_t header_size = 65536;
+        uint64_t end = header_size;
+        std::ostringstream expected;
+        expected << "MAYA-DS4-EXPERTS 1\n";
+        std::vector<bool> used(files_.buf.size(), false);
+        for (const Geo& g : geo_)
+            if (g.n_exp > 0) for (int file : g.file) used[file] = true;
+        for (size_t i = 0; i < used.size(); ++i) {
+            if (!used[i]) continue;
+            struct stat st{};
+            if (::fstat(files_.buf[i], &st) || !S_ISREG(st.st_mode)) return false;
+            expected << "F " << i << ' ' << st.st_dev << ' ' << st.st_ino << ' ' << st.st_size << ' '
+                     << (static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec) << '\n';
+        }
+        records_.resize(geo_.size());
+        for (size_t l = 0; l < geo_.size(); ++l) {
+            const Geo& g = geo_[l];
+            if (g.n_exp <= 0) continue;
+            Record& rec = records_[l];
+            rec.base = end;
+            expected << "L " << l << ' ' << g.n_exp;
+            for (int r = 0; r < 3; ++r) {
+                rec.parts[r] = rec.bytes;
+                if (g.bytes[r] > slot_bytes_ || kAlign > UINT64_MAX - g.bytes[r]) return false;
+                const uint64_t span = os::direct_span(0, g.bytes[r]);
+                if (span > slot_bytes_ - rec.bytes) return false;
+                rec.bytes += span;
+                expected << ' ' << g.file[r] << ' ' << g.off[r] << ' ' << g.stride[r] << ' ' << g.bytes[r];
+            }
+            if (rec.bytes > (UINT64_MAX - end) / g.n_exp) return false;
+            end += rec.bytes * g.n_exp;
+            expected << '\n';
+        }
+        expected << "END\n";
+        std::string header = expected.str();
+        if (header.size() > header_size) return false;
+        header.resize(header_size, 0);
+        std::string actual(header_size, 0);
+        const auto fd = os::open_par(path);
+        if (fd == os::kBadFd) return false;
+        if (os::file_size(fd) != end || !os::pread_par(fd, actual.data(), header_size, 0) || actual != header) {
+            os::close_fd(fd);
+            return false;
+        }
+        side_buf_ = fd;
+        side_direct_ = os::open_direct("/proc/self/fd/" + std::to_string(fd));
+        std::fprintf(stderr, "ds4: expert sidecar active: one %s read per expert, %llu bytes\n",
+                     side_direct_ == os::kBadFd ? "buffered" : "O_DIRECT", (unsigned long long) end);
+        return true;
+#else
+        (void) path;
+        return false;
+#endif
     }
     // Reserve slots for the highest-ranked experts that fit the byte budget.
     // Each class uses whole slots with its own LRU/LFU victims. At least one slot
@@ -690,25 +766,31 @@ private:
         sp.guess = guess;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
-        sp.left.store(3, std::memory_order_release);
+        sp.left.store(jobs_per_expert(), std::memory_order_release);
         where_[(size_t) layer][(size_t) e] = s;
         if (front) link_front(s);
         else link_back(s);
         const Geo& g = geo_[(size_t) layer];
         {
             std::lock_guard<std::mutex> qk(q_mu_);
-            for (int r = 0; r < 3; ++r) {
-                Job j;
-                j.slot = s;
-                j.layer = layer;
-                j.e = e;
-                j.r = r;
-                j.file = g.file[r];
-                j.off = g.off[r] + (uint64_t) e * g.stride[r];
-                j.len = g.bytes[r];
-                j.dst = sp.base + offsets(layer)[r];
-                j.guess = guess;
+            if (sidecar()) {
+                const Record& rec = records_[layer];
+                Job j{s, layer, e, -1, -1, rec.base + e * rec.bytes, rec.bytes, sp.base, guess};
                 (guess ? guess_q_ : demand_q_).push_back(j);
+            } else {
+                for (int r = 0; r < 3; ++r) {
+                    Job j;
+                    j.slot = s;
+                    j.layer = layer;
+                    j.e = e;
+                    j.r = r;
+                    j.file = g.file[r];
+                    j.off = g.off[r] + (uint64_t) e * g.stride[r];
+                    j.len = g.bytes[r];
+                    j.dst = sp.base + offsets(layer)[r];
+                    j.guess = guess;
+                    (guess ? guess_q_ : demand_q_).push_back(j);
+                }
             }
         }
         q_cv_.notify_all();
@@ -855,6 +937,24 @@ private:
         }
         return ok;
     }
+    bool read_record(const Job& j) {
+        if (!side_failed_.load(std::memory_order_relaxed)) {
+            if (side_direct_ != os::kBadFd && os::pread_direct(side_direct_, j.dst, j.len, j.off)) {
+                counts_.direct_bytes.fetch_add(j.len, std::memory_order_relaxed);
+                return true;
+            }
+            if (os::pread_par(side_buf_, j.dst, j.len, j.off)) return true;
+            if (!side_failed_.exchange(true))
+                std::fprintf(stderr, "ds4: expert sidecar read failed; using original GGUF for subsequent reads\n");
+        }
+        const Geo& g = geo_[j.layer];
+        for (int r = 0; r < 3; ++r) {
+            const uint64_t src = g.off[r] + j.e * g.stride[r];
+            if (!os::pread_par(files_.buf[g.file[r]], j.dst + records_[j.layer].parts[r], g.bytes[r], src))
+                return false;
+        }
+        return true;
+    }
     void reader() {
         std::vector<os::fd_t> own;   // (unbuffered: this reader's own handles, opened as first needed)
         std::vector<char> tried;
@@ -869,7 +969,7 @@ private:
                 q.pop_front();
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
-            const bool ok = read(j, own, tried);
+            const bool ok = j.r < 0 ? read_record(j) : read(j, own, tried);
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
             sp.left.fetch_sub(1, std::memory_order_acq_rel);

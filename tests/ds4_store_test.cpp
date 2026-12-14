@@ -9,6 +9,11 @@
 #include "ds4_store.hpp"
 
 #if !defined(_WIN32)
+#if defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#include <sys/wait.h>
+#endif
 #include <fcntl.h>
 #include <sys/mman.h>
 #endif
@@ -103,10 +108,10 @@ bool make_model(const std::string& dir, Model& m) {
     m.plain.paths = m.files.paths;
     return m.files.buf[0] != os::kBadFd && m.files.buf[1] != os::kBadFd;
 }
-bool same(const Model& m, int layer, int e, int r, const uint8_t* p) {
+bool same(const Model& m, int layer, int e, int r, const uint8_t* p, bool gguf_offsets = true) {
     const ExpertStore::Geo& g = m.geo[(size_t) layer];
     const uint64_t off = g.off[r] + (uint64_t) e * g.stride[r];
-    if (((uintptr_t) p) % 4096 != off % 4096) return false;   // (the page offset the file's mapping has it at)
+    if (((uintptr_t) p) % 4096 != (gguf_offsets ? off % 4096 : 0)) return false;   // (the page offset the file's mapping has it at)
     for (uint64_t i = 0; i < g.bytes[r]; ++i)
         if (p[i] != byte_at(g.file[r], off + i)) return false;
     return true;
@@ -191,7 +196,7 @@ std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vect
         for (int i : out) {
             ++got;
             if (check && h.st[(size_t) i] == ExpertStore::kHit)
-                for (int r = 0; r < 3; ++r) EXPECT(same(m, l, h.e[(size_t) i], r, st.mat(h, i, r)));
+                for (int r = 0; r < 3; ++r) EXPECT(same(m, l, h.e[(size_t) i], r, st.mat(h, i, r), !st.sidecar()));
         }
     EXPECT(got == es.size());
     st.release(h);
@@ -635,6 +640,69 @@ void test_compact(Model& m) {
     m.geo = original;
 }
 
+#if defined(__linux__)
+void test_sidecar(const std::string& dir, const char* builder, Model& m) {
+    namespace fs = std::filesystem;
+    std::string tmp = dir + "/ds4-sidecar-test-XXXXXX";
+    if (!::mkdtemp(tmp.data())) { EXPECT(false); return; }
+    const std::string side = tmp + "/experts.bin";
+    m.geo.pop_back(); // the deliberate out-of-file layer is not in this pack
+    auto g = m.geo;
+    g[1].bytes[1] = 2701; // second slot class with padding between matrices
+    m.geo = g;
+    std::ofstream(tmp + "/ds4.txt") << "num_hidden_layers 3\nn_routed_experts " << kExp << '\n';
+    std::ofstream tensors(tmp + "/tensors.txt");
+    for (size_t i = 0; i < m.paths.size(); ++i)
+        tensors << "file " << i << " " << fs::absolute(m.paths[i]).string() << '\n';
+    const int role[] = {1, 3, 2};
+    for (size_t l = 0; l < g.size(); ++l)
+        for (int e = 0; e < kExp; ++e)
+            for (int r = 0; r < 3; ++r)
+                tensors << "t layers." << l << ".ffn.experts." << e << ".w" << role[r] << ".weight IQ2_XXS "
+                        << g[l].file[r] << ' ' << g[l].off[r] + e*g[l].stride[r] << ' ' << g[l].bytes[r] << '\n';
+    tensors.close();
+    const pid_t child = fork();
+    if (child == 0) {
+        execlp("python3", "python3", builder, tmp.c_str(), tmp.c_str(), side.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0) {
+        EXPECT(false); fs::remove_all(tmp); return;
+    }
+    ExpertStore::Cfg c;
+    c.sidecar_path = side;
+    c.budget = 16 * ExpertStore::slot_layout(g);
+    c.chunk_slots = 1;
+    c.readers = 1;
+    Gate gate;
+    c.before_read = [&](const ExpertStore::ReadNote& n) { gate.hook(n); };
+    std::vector<std::pair<int,int>> ranked;
+    ExpertStore st;
+    std::string err;
+    EXPECT(st.init(c, g, m.files, err, &ranked) && st.sidecar() && st.compact());
+    ask(st, m, 0, {0, 1, 2});
+    EXPECT(gate.count() == 3 && st.counts().failed == 0);
+    gate.close(1, 0);
+    EXPECT(st.guess(1, 0) && wait_for([&]{return gate.count() == 4;}));
+    EXPECT(st.guess(1, 1) && st.cancel_stale(1) == 1);
+    gate.open(1, 0);
+    ask(st, m, 1, {0, 1});
+    auto stale = g;
+    ++stale[0].off[2];
+    ExpertStore other;
+    EXPECT(other.init(c, stale, m.files, err, &ranked) && !other.sidecar());
+    // Simulate storage failure after opening a valid sidecar. The missing
+    // record must be reconstructed from the original shard in the packed slot.
+    EXPECT(chmod(side.c_str(), 0600) == 0 && truncate(side.c_str(), 65536) == 0);
+    ask(st, m, 2, {0, 1});
+    EXPECT(st.counts().failed == 0);
+    ExpertStore truncated;
+    EXPECT(truncated.init(c, g, m.files, err, &ranked) && !truncated.sidecar());
+    fs::remove_all(tmp);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -660,6 +728,9 @@ int main(int argc, char** argv) {
     test_split(m);
     test_put(m);
     test_compact(m);
+#if defined(__linux__)
+    if (argc > 2) test_sidecar(dir, argv[2], m);
+#endif
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

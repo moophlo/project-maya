@@ -1323,6 +1323,7 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 
 | Setting | Default | |
 | --- | --- | --- |
+| `MAYA_DS4_STORE_SIDECAR` | unset | Optional Linux path to a verified, host-local copy of the routed weights with gate, up and down contiguous. Build once using `python3 tools/ds4/expert_sidecar.py PACK MODEL_DIR OUTPUT` and mount the output read-only. Uses one aligned read per expert on a RAM-store miss. Keep the original shards. Rebuild after replacing them or moving to a different filesystem. |
 | `--ssd-cache GB\|auto\|off` (or `DS4_STORE_GB`) | off | the store's size in GB, at most every expert it could hold; `auto`: the free RAM at load (after VRAM's experts and any RAM copies) less `DS4_STORE_ROOM_GB`, not started under 4 GB |
 | `--ssd-policy lru\|lfu` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full |
 | `DS4_STORE_ROOM_GB` | 12 | `auto` leaves this much of the free RAM to the system and the owner's programs |

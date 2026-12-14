@@ -9069,6 +9069,7 @@ struct Model::Impl {
             bytes = std::min<uint64_t>(cap, (uint64_t) (req * 1e9));
         }
         ExpertStore::Cfg c;
+        if (const char* path = ds4_env("DS4_STORE_SIDECAR")) c.sidecar_path = path;
         c.budget = (size_t) bytes;
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
