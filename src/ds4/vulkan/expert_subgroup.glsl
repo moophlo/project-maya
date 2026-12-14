@@ -2,6 +2,9 @@
 // assigns one or several rows to each workgroup. Decode GGUF weights in place.
 layout(constant_id = 3) const uint rowsPerGroup = 1;
 shared float hiddenTile[32];
+#ifdef MAYA_DIRECT
+shared float partnerHiddenTile[32];
+#endif
 // Same storage binding, with aligned vector loads for the bandwidth diagnostic.
 #ifndef MAYA_DIRECT
 layout(set=0, binding=0, std430) readonly buffer WeightVectors { uvec4 weight4[]; };
@@ -175,7 +178,7 @@ void prepareRoutes() {
         if(invalid!=0)atomicAdd(unmapped,invalid);
         data[routeMeta]=2304/p.roleRows; data[routeMeta+1]=jobs;data[routeMeta+2]=1;
         data[routeMeta+3]=72; data[routeMeta+4]=numActive;data[routeMeta+5]=1;
-        data[routeMeta+6]=5120/p.roleRows;data[routeMeta+7]=jobs;data[routeMeta+8]=1;
+        data[routeMeta+6]=5120/8;data[routeMeta+7]=jobs;data[routeMeta+8]=1;
     }
 }
 #endif
@@ -274,6 +277,7 @@ void main() {
             if(lane==0){
                 routeSlot=partnerSlot;
                 if(operation==1)p.result.word[routeSlot*5120+row]=floatBitsToUint(result2);
+                else if (operation == 4) partnerHiddenTile[slot] = result2;
                 else data[outputBase()+row]=floatBitsToUint(result2);
                 routeSlot=firstSlot;
             }
@@ -282,7 +286,7 @@ void main() {
         if (lane == 0) {
 #ifdef MAYA_DIRECT
             if (operation==1) p.result.word[expertIndex()*5120 + row] = floatBitsToUint(result);
-            else
+            else if (operation != 4)
 #endif
             data[outputBase() + row] = floatBitsToUint(result);
             if (operation == 4) hiddenTile[slot] = result;
@@ -299,6 +303,17 @@ void main() {
                 v = vec4(hiddenTile[j], hiddenTile[j+1], hiddenTile[j+2], hiddenTile[j+3]);
             }
             quantize32(v, hiddenQuantBase(), p.hiddenWidth, group);
+#ifdef MAYA_DIRECT
+            if (partnerSlot != 0xffffffffu) {
+                vec4 partner = vec4(0);
+                if (lane < 8) {
+                    uint j = lane * 4;
+                    partner = vec4(partnerHiddenTile[j], partnerHiddenTile[j+1],
+                                   partnerHiddenTile[j+2], partnerHiddenTile[j+3]);
+                }
+                quantize32(partner, p.quantDst + partnerSlot * p.dstStride, p.hiddenWidth, group);
+            }
+#endif
         }
     }
 }

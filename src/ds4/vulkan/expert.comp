@@ -90,7 +90,7 @@ uint expertIndex() {
 }
 uint inputBase() {
 #ifdef MAYA_DIRECT
-    if (operation == 3) return p.src + (expertIndex()/8) * p.srcStride;
+    if (operation == 3 || operation == 4) return p.src + (expertIndex()/8) * p.srcStride;
 #endif
     return p.src + expertIndex() * p.srcStride;
 }

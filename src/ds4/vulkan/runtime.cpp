@@ -73,11 +73,20 @@ struct Engine {
     uint64_t callbackCount = 0, samples = 0, timerMask = 0;
     double periodNs = 0, gpuUs = 0, serviceUs = 0;
     uint64_t calls=0,rows=0;
+    U32 fusionThreads = 0;
     explicit Engine(const std::string& bus){
+        const char* fusion = std::getenv("MAYA_VK_FUSE_HIDDEN");
+        if (fusion && std::strcmp(fusion, "1") == 0) fusionThreads = 256;
+        if (fusion && std::strcmp(fusion, "wide") == 0) fusionThreads = 1024;
         vk::ApplicationInfo app("maya-routed-direct",1,"maya",1,VK_API_VERSION_1_2);
         instance=vk::createInstanceUnique({{},&app});
         for(auto g:instance->enumeratePhysicalDevices())if(pci_address(g)==bus)gpu=g;
         require(bool(gpu),"same PCI device unavailable in Vulkan");
+        if (fusionThreads) {
+            const auto limits = gpu.getProperties().limits;
+            require(fusionThreads <= limits.maxComputeWorkGroupInvocations && fusionThreads <= limits.maxComputeWorkGroupSize[0],
+                    "fused projection workgroup exceeds the device limit");
+        }
         auto families=gpu.getQueueFamilyProperties();
         while(family<families.size() && !(families[family].queueFlags & vk::QueueFlagBits::eCompute))++family;
         require(family<families.size(),"missing compute queue");
@@ -133,7 +142,7 @@ struct Engine {
             timerEnd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *timer, 1);
             timerEnd.end();
         }
-        std::fprintf(stderr,"routed-vulkan device=%s dma_buf=1 weight_staging_bytes=0\n",bus.c_str());
+        std::fprintf(stderr,"routed-vulkan device=%s dma_buf=1 weight_staging_bytes=0 fusion_threads=%u\n",bus.c_str(),fusionThreads);
     }
     Imported& allocation(const void* ptr){
         const auto value=reinterpret_cast<uint64_t>(ptr);
@@ -171,7 +180,7 @@ struct Engine {
         auto key=std::make_tuple(op,fmt,cols);auto it=kernels.find(key);
         if(it!=kernels.end())return *it->second;
         const bool projection=op==1 || op==3;
-        const std::array<U32,20> data={op,fmt,op==0?32u:256u,projection?8u:1u,
+        const std::array<U32,20> data={op,fmt,op==4?fusionThreads:(op==0?32u:256u),op==4?32u:(projection?8u:1u),
             0,1,0,1,1,1,0,cols,32,0,0,1,1,1,1,0};
         std::array<vk::SpecializationMapEntry,20> map;
         for(U32 i=0;i<map.size();++i)map[i]=vk::SpecializationMapEntry(i,i*4,4);
@@ -216,18 +225,28 @@ struct Engine {
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute,kernel(op,type,cols));
             cmd.pushConstants(*layout,stage,0,sizeof(p),&p);
             if(op==0 && p.user.hiddenWidth==0)cmd.dispatch(nx,ny,1);
-            else {auto i=op==3?0u:(op==0?3u:6u);cmd.dispatchIndirect(*scratch->buffer,(maxRows*groupSlots*stride+i)*4);}
+            else {auto i=(op==3 || op==4)?0u:(op==0?3u:6u);cmd.dispatchIndirect(*scratch->buffer,(maxRows*groupSlots*stride+i)*4);}
         };
         auto barrier=[&](){cmd.pipelineBarrier(compute,compute,{},vk::MemoryBarrier(writeAccess,readAccess|writeAccess),{},{});};
+        p.roleRows = fusionThreads ? 32 : 8;
         p.picks=k.k;p.user={dim,0,0,0,xq,0,0};p.user.dstStride=stride;
         run(0,0,dim,dim/32,k.rows);
         cmd.pipelineBarrier(compute,compute|vk::PipelineStageFlagBits::eDrawIndirect,{},
                             vk::MemoryBarrier(writeAccess,readAccess|vk::AccessFlagBits::eIndirectCommandRead),{},{});
         p.picks=k.k;p.user={dim,U32(k.tg),U32(k.off[0]),xq,hidden,U32(k.off[1]),k.limit};
         p.user.srcStride=groupSlots*stride;p.user.dstStride=stride;
-        run(3,k.tg,dim,ff/8,k.rows*k.k);barrier();
-        p.user={ff,0,0,hidden,hq,0,0};p.user.hiddenWidth=ff;p.user.srcStride=stride;p.user.dstStride=stride;
-        run(0,0,ff,ff/32,k.rows*k.k);barrier();
+        if (fusionThreads) {
+            // Each workgroup produces a complete Q8 block for each selected row.
+            // Quantize both rows before discarding their floating-point activations.
+            p.user.hiddenWidth = ff;
+            p.user.quantDst = hq;
+            run(4,k.tg,dim,ff/32,k.rows*k.k);
+        } else {
+            run(3,k.tg,dim,ff/8,k.rows*k.k);barrier();
+            p.user={ff,0,0,hidden,hq,0,0};p.user.hiddenWidth=ff;p.user.srcStride=stride;p.user.dstStride=stride;
+            run(0,0,ff,ff/32,k.rows*k.k);
+        }
+        barrier();
         p.user={ff,U32(k.td),U32(k.off[2]),hq,0,0,0};p.user.srcStride=stride;
         run(1,k.td,ff,dim/8,k.rows*k.k);ownership(false);
         cmd.end();
